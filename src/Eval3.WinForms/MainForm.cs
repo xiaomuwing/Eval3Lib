@@ -55,7 +55,6 @@ public partial class MainForm : Form
     private void UpdateStatus()
     {
         lblEngine.Text = _session.Summary;
-        _ = _session.Libraries;
     }
 
     private void OnExitClick(object? sender, EventArgs e) => Close();

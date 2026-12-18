@@ -18,7 +18,14 @@ public sealed class VariableExpression : Expression
     public override Type SystemType => _variable.SystemType;
 
     /// <inheritdoc />
-    public override object? Evaluate() => _variable.Value;
+    public override object? Evaluate()
+    {
+        object? value = _variable.Value;
+
+        // 数值型变量的 null 统一按 0 处理（与运算符、函数实参的约定一致），
+        // 这样树遍历与数值快路径对同一公式给出相同结果。
+        return value is null && _variable.EvalType == EvalType.Number ? 0d : value;
+    }
 
     /// <inheritdoc />
     public override string Name =>

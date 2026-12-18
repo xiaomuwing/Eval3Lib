@@ -9,7 +9,7 @@
   24 核并行吞吐 **约 11.8 亿次/秒**；比旧的 `DataTable.Compute` 方案快 **约 1 500 倍**
 * 表达式树编译后端：**FastExpressionCompiler**（直接生成 IL），编译耗时约为 `Expression.Compile()` 的 **1/20 ~ 1/200**
 * 水蒸汽物性库：`Eval3.Thermo`（可选工程，纯托管 IAPWS-IF97，无原生依赖）
-* 单元测试：**183 个 xUnit 用例全部通过**
+* 单元测试：**278 个 xUnit 用例全部通过**
 
 ---
 
@@ -23,7 +23,7 @@
 | 对象路径整树编译 | `Compilation/ObjectPlan.cs` | 文本模板 **104 → 66 ns**，分配 **400 → 168 B（-58%）** |
 | 日期运算进整树 | `NumericPlan` / `ObjectPlan` | 日期差 **6.8 → 1.8 ns**、零分配；日期 ± 天数进入对象路径 |
 | 常量折叠 / 数值 `if` | `NumericPlan` | 全常量公式 0 次 IL；`if` **48 B → 0 B** |
-| 安全 CSE | `NumericPlan` + `[Pure]` | 重复子式 **33.8 → 4.7 ns**；纯函数重复 **17.6 → 3.9 ns** |
+| 安全 CSE | `NumericPlan` + `[Pure]` | 重复子式 **33.8 → 4.7 ns**；纯函数重复 **17.6 → 3.9 ns**；结构编号 O(n)，400 项公式编译 261 ms / 2.1 GB → **约 10 ms / 2 MB** |
 | 列式批量 | `BatchFormula` | 1M 点 **0.4～2.5 ns/点**（逐点 4～5 ns） |
 | 解析缓存 | `Runtime/ExpressionCache.cs` | 同一公式重复解析 **21 ns / 0 B**（首次解析仍约 1 650 B） |
 | LRU 公式缓存 | `Runtime/FormulaCache.cs` | 不再整表清空；`CacheHits / CacheMisses` |
@@ -54,13 +54,28 @@ var options = new EvaluatorOptions
     NumericMode = NumericMode.Double,    // Double / Decimal / Integer
     EnableParseCache = true,             // 编辑器重复校验同一公式时复用 AST
     MaxCacheSize = 2048,                 // LRU 容量（公式缓存与 AST 缓存共用）
+    MaxNestingDepth = 128,               // 嵌套层数上限（1～512），超限抛 ParserException 而不是栈溢出
 };
 
 var compiled = evaluator.Compile("Round(price * count, 2)");
 object? value = compiled.EvaluateWithDiagnostics();   // 失败时带出错节点
 ```
 
-> 说明：下文 §3.3 的优化清单与 §4 的实测表是升级前基线；最新数据以本节为准。> 说明：下文 §3.3 的优化清单与 §4 的实测表是升级前基线；最新数据以本节为准。
+> 说明：下文 §3.3 的优化清单与 §4 的实测表是升级前基线；最新数据以本节为准。
+
+> 2026-12 代码审查修复后的补充说明：
+> * **CSE 只在同一求值区域内合并**：`if` 的两个分支、`and` / `or` 的右操作数各自是独立区域，
+>   未命中的分支不会被求值（纯函数同样可能抛异常）；结构编号改为整数驻留，编译时间与内存随公式长度线性增长。
+> * **变量容器按名称复用实例**：`Set` / 删除后重新 `Set` / `Clear` 后重新 `Set` 都无需清缓存；
+>   增删函数库会自动作废已缓存的公式。
+> * **跨类型比较在解析期报错**；`decimal` / 整数比较按各自类型精确进行；嵌套深度有上限。
+> * 上表的纳秒数是修复前在 .NET 10.0.11 上测得的，与当前环境（.NET 10.0.16）不是同一次测量，
+>   绝对值不可直接比较（README 自己也注明：绝对值随 CPU 频率 / 功耗状态漂移可达 2 倍）。
+>   修复后求值路径没有新增间接寻址：数值路径的变量读取与修复前是同一份 IL；
+>   对象路径的数值变量读取多一次内联的 null 判断（null 按 0 处理）。
+>   唯一不保证逐位一致的是 **NaN 的符号位**：
+>   JIT 常量折叠 `x % 0` 得到的默认 NaN 与运行期取模不同（`IsNaN`、比较、格式化结果一致）。
+>   约 3 万条随机公式对拍中，默认路径与树遍历除 NaN 符号位外零差异。
 
 ---
 
@@ -89,7 +104,7 @@ src/
   Eval3.Cli/                     命令行验算工具（eval3 "1+2*3"）
   Eval3.Benchmarks/              命令行性能对比工具
   Eval3.Thermo/                  ★ 水蒸汽物性函数库（可选，net10.0，纯托管，依赖 XSteamNET）
-tests/Eval3.Tests/               xUnit 测试（163 个用例）
+tests/Eval3.Tests/               xUnit 测试（278 个用例，含 RegressionTests / BugFixTests 回归测试）
 docs/screenshots/                界面截图
 legacy/                          原始 VB / C# 源码（原样保留，便于对照）
 ```
@@ -103,7 +118,7 @@ legacy/                          原始 VB / C# 源码（原样保留，便于�
 
 ```powershell
 dotnet build Eval3Lib.sln -c Release          # 编译全部项目
-dotnet test  tests\Eval3.Tests -c Release     # 运行 163 个单元测试
+dotnet test  tests\Eval3.Tests -c Release     # 运行 278 个单元测试
 
 dotnet run --project src\Eval3.WinForms -c Release                  # 启动验算界面
 dotnet run --project src\Eval3.Cli -c Release -- "Round(1000/3, 2)"  # 命令行验算
@@ -187,7 +202,8 @@ dotnet run --project src\Eval3.WinForms -c Release -- --render docs\screenshots 
 转换规则与反射调用逐条对齐，因此快路径与树遍历结果**逐位相同**：
 
 * 整型形参用 `Convert.ToInt32(double)` 而不是强制转换，保留 `ValueConvert.ConvertTo` 的银行家舍入与溢出行为；
-* 变量实参为 `null` 时仍抛出与反射路径一致的 `InvalidCastException`，不会静默变成 `0`；
+* 数值型变量为 `null` 时统一按 `0` 处理（运算符、函数实参、裸引用三条路径一致，不抛异常），
+  因此空值可以在公式里用 `= 0` 判断；
 * 返回 `decimal` / `long` / `float` 等类型的成员按同样的规则换算成 `double`。
 
 同进程对照（400,000 次迭代，取 3 轮最快值；绝对值随 CPU 频率状态波动，以倍数与分配量为准）：
@@ -332,7 +348,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\Compare-Performance.ps
 | 1 | `or` | 逻辑或（短路） |
 | 2 | `and` | 逻辑与（短路） |
 | 3 | `not` | 逻辑非（一元） |
-| 4 | `=` `<>` `<` `<=` `>` `>=` | 比较，结果为布尔值 |
+| 4 | `=` `<>` `<` `<=` `>` `>=` | 比较，结果为布尔值；两侧类型须一致（数值 / 日期 / 布尔 / 文本），跨类型比较在解析期报错 |
 | 5 | `&` | 字符串连接 |
 | 6 | `+` `-` | 加减（数值、日期 ± 天数、字符串相加） |
 | 7 | `*` `/` `%` | 乘、除、取模 |
@@ -345,7 +361,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\Compare-Performance.ps
 | --- | --- |
 | `12`、`12.5`、`.5`、`1.2e-3` | 数值 |
 | `"文本"`、`'文本'`、`"a""b"`（转义引号） | 字符串 |
-| `#2024/01/31#`、`#2024-01-31 08:30:00#` | 日期时间 |
+| `#2024/01/31#`、`#2024-01-31 08:30:00#` | 日期时间（按固定格式表 + 不变文化解析，与机器区域设置无关；歧义写法如 `#01/02/2024#` 按「日/月/年」理解；展示统一为 `yyyy-MM-dd` / `yyyy-MM-dd HH:mm:ss`） |
 | `true` / `yes`、`false` / `no` | 布尔 |
 | `if(条件, 真值, 假值)` | 条件表达式（分支惰性求值） |
 | `"合计：%[单价 * 数量]"` | 字符串插值，子表达式按展示规则格式化 |
@@ -389,7 +405,7 @@ var evaluator = new Evaluator(new EvaluatorOptions
 });
 evaluator.AddEnvironmentFunctions(
     variables,                            // 变量
-    typeof(MathLibrary),                  // 静态函数库（传入 Type）
+    typeof(MathLibrary),                  // 静态函数库（传入 Type，只暴露静态成员）
     typeof(TextLibrary),
     typeof(DateLibrary),
     typeof(FinanceLibrary));
@@ -406,9 +422,11 @@ bool fast = formula.HasNumericFastPath;
 // 3) 并发批量验算（表达式树不可变，可安全并行）
 Parallel.For(0, 10000, _ => formula.EvaluateNumber());
 
-// 4) 变量改值后立即生效；类型变化时清缓存
-variables.Find("数量")!.Value = 20d;
-evaluator.ClearCache();
+// 4) 变量改值后立即生效：Set / Find().Value / 删除后重新 Set 都不需要清缓存
+//    （容器按名称复用同一个 EvalVariable 实例）；只有变量的静态类型变化时才需要 ClearCache。
+//    增删函数库（AddEnvironmentFunctions / RemoveEnvironmentFunctions）会自动作废已缓存的公式。
+variables.Set("数量", 20d);                    // 同一个实例原地更新，已编译公式立即读到 20
+evaluator.ClearCache();                        // 仅在变量静态类型变化后需要
 
 // 5) 错误定位
 if (!evaluator.TryEvaluate("1 + * 2", out _, out EvalException? error)
@@ -509,7 +527,7 @@ engine.EvaluateNumber("PT2H(1, 300) - P2HG(0.1)");   // 汽轮机理想比焓降
 | **单条验算** | 输入即时验算（F5 / Ctrl+Enter），显示结果、逻辑类型 / .NET 类型、解析与求值耗时、是否走免装箱快路径、缓存命中、表达式树；出错时给出**位置**与 `⟦⟧` 定位标记；历史记录双击回填 |
 | **批量验算** | 多行公式 + 期望值，并行验算（可选并行度）、自动判定 通过 / 不一致 / 错误、进度条、汇总吞吐、CSV 导出、剪贴板导入 |
 | **变量** | 变量表格增删改（数值 / 文本 / 日期 / 布尔），修改后自动重建组件并清空公式缓存 |
-| **函数库** | 勾选启用内置函数库；浏览 57 个可用函数（名称 / 签名 / 说明）并搜索，双击插入到验算页 |
+| **函数库** | 勾选启用内置函数库；浏览 164 个可用函数 / 属性（名称 / 签名 / 说明）并搜索，双击插入到验算页 |
 | **性能测试** | 对任意公式测量：解析 + 求值 / 缓存求值 / 免装箱快路径 / 并行吞吐，并可与 **DataTable.Compute（旧方案）** 对比 |
 
 ![批量验算](docs/screenshots/Eval3_1.png)
@@ -548,14 +566,14 @@ engine.EvaluateNumber("PT2H(1, 300) - P2HG(0.1)");   // 汽轮机理想比焓降
 
 | 旧版问题 | 新版行为 |
 | --- | --- |
-| 比较运算符（`>` `<` `=` `<>` `>=` `<=`）在 `opCodeBinary` 中未接线，直接抛“无法应用运算符” | 完整实现，支持数值 / 日期 / 布尔 / 文本比较 |
+| 比较运算符（`>` `<` `=` `<>` `>=` `<=`）在 `opCodeBinary` 中未接线，直接抛“无法应用运算符” | 完整实现，支持数值 / 日期 / 布尔 / 文本比较；两侧类型不一致时在解析期报错，`decimal` 与整数按各自类型精确比较 |
 | `if(条件, 真, 假)` 在解析器中未实现 | 已实现，分支惰性求值 |
 | 日期字面量以字符串存入 `opCodeImmediate`，日期运算强制转换失败 | 词法期解析为 `DateTime`，支持 `+ 天数`、`- 日期` |
 | 数组下标被变量容器吞掉（参数被静默忽略） | 修复：按参数个数进入下标 / 索引器处理 |
 | 变量名可能被容器自身成员遮蔽（如 `count` 被 `Count` 属性覆盖） | 变量优先，容器成员其次 |
 | `%` 语义在 VB 版（百分比）与 C# 版（取模）之间不一致 | 通过 `PercentMode` 显式选择；并修正 `100 * 5%` 的重复计算问题 |
 | `%[...]` 字符串插值代码被注释、不可用 | 实现为解析期编译、求值期计算 |
-| `CDbl` / `CStr` 依赖当前区域设置 | 统一使用不变文化，跨区域结果一致 |
+| `CDbl` / `CStr` 依赖当前区域设置 | 统一使用不变文化：数值 / 文本转换、日期字面量解析、日期展示（`yyyy-MM-dd`）都与机器区域设置无关 |
 | 求值期 `DirectCast` + 逐节点类型判断、`MethodInfo.Invoke` | 解析期定类型 + 编译调用委托，求值期零反射 |
 
 ### 实测对照
@@ -581,7 +599,7 @@ engine.EvaluateNumber("PT2H(1, 300) - P2HG(0.1)");   // 汽轮机理想比焓降
 | `not true` | ✅ `False` | ✅ `False` |
 | `if(true, 1, 2)` | ❌ `No Expression found` | ✅ `1` |
 | `#2024/01/31#` | ⚠️ 返回字符串 `2024/01/31` | ✅ 返回 `DateTime` |
-| `#2024/01/31# + 1` | ❌ `InvalidCastException` | ✅ `2024/2/1` |
+| `#2024/01/31# + 1` | ❌ `InvalidCastException` | ✅ `2024-02-01` |
 | `#2024/02/10# - #2024/02/01#` | ❌ `InvalidCastException` | ✅ `9` |
 | `"abc".Length` | ✅ `3` | ✅ `3` |
 | `"合计：%[1 + 1]"` | ❌ `合计：1<nothing> + 1]` | ✅ `合计：2` |
@@ -601,12 +619,22 @@ engine.EvaluateNumber("PT2H(1, 300) - P2HG(0.1)");   // 汽轮机理想比焓降
 dotnet test tests\Eval3.Tests -c Release
 ```
 
-163 个用例覆盖：算术与优先级、比较与逻辑短路、字符串与转义、字符串插值、日期算术与日期函数、
+278 个用例覆盖：算术与优先级、比较与逻辑短路、字符串与转义、字符串插值、日期算术与日期函数、
 中文变量、变量容器链、数组下标（C# / VB 语法）、成员访问与重载、`params` 与可选参数、函数库链、
 错误位置与异常包装、公式缓存、免装箱快路径、并行求值、表达式树与函数清单、
 表达式树编译后端（快速编译 / 回退 / 两条后端结果一致）、
 数值快路径覆盖范围（变量 / 函数调用进入快路径、与逐节点求值结果一致、日期与文本不走快路径）、
 水蒸汽物性库（与历史 WASPCN 的数值对照、热力学恒等式自洽、并行一致性、越界抛异常）等。
+
+`RegressionTests` 是 2026-12 代码审查后的回归测试，覆盖：变量容器实例稳定（`Set` / 删除 / `Clear` / `Add` 后
+已编译公式读到当前值）、增删函数库作废缓存、CSE 不破坏 `if` 惰性且求值顺序与树遍历一致、
+长公式编译分配线性增长、void 方法 / 只写属性 / 静态库上的 `Object` 实例方法、
+`decimal` 与整数精确比较、跨类型比较与不可能的转换在解析期报错、嵌套深度上限（含嵌套字符串插值）、
+`MathLibrary` 的 `PadLeft` / `Trunc` / `Split` / PT100 查表 / 文本函数不变文化、
+Integer / Decimal 模式的一元负号与字面量精度、日期字面量与展示不依赖区域设置、`TimeSpan` / `char` 类型映射。
+
+`BugFixTests` 是同一轮审查遗留缺陷的回归测试，覆盖：数组下标必须为整数且在界内（两条求值路径一致）、
+错误定位不重复调用非纯函数、验算比较按实际值而不是两位小数的展示文本、`?` 不再当作减号、`RandomX` 结果落在区间内。
 
 ---
 
@@ -618,3 +646,22 @@ dotnet test tests\Eval3.Tests -c Release
 4. 旧 `opCode` 的消费点（取 `.value`）改为 `Expression.Evaluate()`；
    高频调用处改为 `Evaluator.Compile(...)` + `CompiledFormula.EvaluateNumber()`。
 5. `Parse` 结果不可写；如需在解析后修改变量，请更新 `EvalVariable.Value`（求值时读取最新值）。
+
+### 2026-12 修复带来的行为变化（迁移时请核对）
+
+| 变化 | 说明 |
+|---|---|
+| 数值型变量的 `null` 统一按 `0` | 以前作为函数实参时抛 `InvalidCastException`、参与运算符时按 `0`；现在三条路径都按 `0`（与 `ValueConvert.ToDouble(null)` 一致） |
+| 跨类型比较在解析期报错 | `5 > "10"`、`#2024-01-31# > 5`、`true = 1` 之类不再按文本序号比较；请显式转换两侧 |
+| 日期不依赖区域设置 | `#01/02/2024#` 一律按「日/月/年」解析为 2024-02-01；日期展示改为 `yyyy-MM-dd` / `yyyy-MM-dd HH:mm:ss`（`&` 连接同样如此） |
+| 静态库只暴露静态成员 | 以 `Type` 注册的库不再暴露 `Object` 的 `ToString` / `Equals` / `GetHashCode` / `GetType` |
+| void 方法与只写属性 | void 方法现在可以正常编译并返回 `null`；只写属性在解析期报「没有 getter」 |
+| 嵌套深度上限 128 | 超限抛 `ParserException`（可通过 `EvaluatorOptions.MaxNestingDepth` 调整，范围 1～512） |
+| `MathLibrary` | `PadLeft` 填充串为空时抛异常（以前死循环）；`Trunc` 改为向零截断到指定小数位并返回 `double`；`Split` 按整个分隔串切分；PT100 查表修正了 407～408 ℃ 区间的一处数据错误；`Upper` / `Lower` / `WCase` / `RandomX` 改用不变文化；`Dec` / `Round(object)` 接受文本实参 |
+| `DictionaryVariableBag.Add` | 同名变量已存在时不再替换实例，而是把新实例的值 / 类型 / 说明复制到已有变量（保持实例稳定，已编译公式无需清缓存） |
+| 数组下标必须是整数且在界内 | `arr[1.9]` 不再静默取 `arr[1]`，改为报「下标必须是整数」；负数、越界、NaN、超大值给出「超出范围 [0, n]」这样的说明 |
+| `?` 不再是减号 | `5 ? 3` 以前得 2，现在解析期报错并提示用 `-`；旧公式里若有 `?` 需要替换 |
+| 错误定位不重复调用非纯函数 | `EvaluateWithDiagnostics` 失败后只复算纯函数；未标 `[Pure]` 的函数不会被再次调用，定位依据是抛出异常的成员 |
+| 批量验算按实际值比较 | 不再拿两位小数的展示文本比较：`100.004` 对期望 `100` 现在是「不一致」，`1/3` 对期望 `0.3333333333` 是「通过」；不一致时备注给出完整精度的实际值 |
+| 导出 CSV 防公式注入 | 以 `= + - @` 开头的非数值字段加单引号前缀并加引号；含逗号、引号、换行的字段加引号 |
+| `RandomX` | 结果严格落在 `[min, max)` 内（以前可能低于下限 1e-6）；`min > max` 抛出带中文说明的异常；端点绝对值上限 2000 |

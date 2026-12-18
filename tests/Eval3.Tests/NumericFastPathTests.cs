@@ -110,9 +110,9 @@ public class NumericFastPathTests
         Assert.Equal(ValueConvert.AsDouble(compiled.Evaluate()), compiled.EvaluateNumber());
     }
 
-    /// <summary>变量为 null 时，实参转换仍应抛出与反射调用一致的异常，而不是静默当成 0。</summary>
+    /// <summary>数值型变量为 null 时统一按 0 处理：函数实参、运算符、裸引用三条路径结果一致。</summary>
     [Fact]
-    public void NullVariableArgumentKeepsConversionError()
+    public void NullNumericVariableIsTreatedAsZero()
     {
         var bag = new DictionaryVariableBag();
         bag.Set("price", 12.5);
@@ -125,8 +125,16 @@ public class NumericFastPathTests
 
         bag.Find("price")!.Value = null;
 
-        Assert.Throws<InvalidCastException>(() => compiled.EvaluateNumber());
-        Assert.Throws<InvalidCastException>(() => compiled.Evaluate());
+        Assert.Equal(0d, compiled.EvaluateNumber());
+        Assert.Equal(0d, ValueConvert.AsDouble(compiled.Evaluate()));
+
+        // 树遍历给出相同结果。
+        var treeWalk = new Evaluator(new EvaluatorOptions { EnableJit = false });
+        treeWalk.AddEnvironmentFunctions(bag, typeof(MathLibrary));
+        Assert.Equal(0d, treeWalk.EvaluateNumber("Round(price, 2)"));
+        Assert.Equal(0d, treeWalk.EvaluateNumber("price"));
+        Assert.Equal(1d, treeWalk.EvaluateNumber("price + 1"));
+        Assert.Equal(true, treeWalk.Evaluate("price = 0"));
     }
 
     /// <summary>变量改值后，编译好的数值委托必须读到最新值。</summary>
@@ -172,7 +180,9 @@ public class NumericFastPathTests
     [Fact]
     public void DecimalArgumentsStayOnTreePathToKeepPrecision()
     {
-        const decimal amount = 0.1234567890123456789012345678m;
+        // 期望值必须在运行期计算：若写成 const decimal 再做 (double) 转换，
+        // 编译器会在编译期折叠该常量，结果与运行期 decimal → double 的舍入相差 1 ulp。
+        decimal amount = 0.1234567890123456789012345678m;
         var bag = new DictionaryVariableBag();
         bag.Set("amount", amount);
 
@@ -181,7 +191,7 @@ public class NumericFastPathTests
         CompiledFormula compiled = engine.Compile("AsNumber(amount)");
 
         Assert.False(compiled.HasNumericFastPath);
-        Assert.Equal((double)amount, compiled.EvaluateNumber());
+        Assert.Equal(decimal.ToDouble(amount), compiled.EvaluateNumber());
         Assert.Equal(ValueConvert.AsDouble(compiled.Evaluate()), compiled.EvaluateNumber());
     }
 }

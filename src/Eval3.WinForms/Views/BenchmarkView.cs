@@ -174,14 +174,17 @@ internal sealed class BenchmarkView : ViewBase
         var results = new List<BenchmarkMeasurement>(6);
         int slowIterations = Math.Max(1_000, iterations / 10);
 
-        Session.Evaluator.Parse(formula).Evaluate();
+        // 「未缓存」必须用关闭了解析缓存的求值器：会话求值器默认开启 EnableParseCache，
+        // 直接用它测到的是缓存命中开销（实测约 0.2 µs，真实解析约 2 µs）。
+        Evaluator uncached = Session.CreateUncachedEvaluator();
+        uncached.Parse(formula).Evaluate();
 
         progress.Report("测量：解析 + 求值（未缓存）…");
         token.ThrowIfCancellationRequested();
         results.Add(BenchmarkRunner.Measure(
             "解析 + 求值（未缓存）",
             slowIterations,
-            () => Session.Evaluator.Parse(formula).Evaluate()));
+            () => uncached.Parse(formula).Evaluate()));
 
         CompiledFormula compiled = Session.Evaluator.Compile(formula);
         progress.Report("测量：缓存公式求值（装箱）…");

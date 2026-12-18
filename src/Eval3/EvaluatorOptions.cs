@@ -58,4 +58,13 @@ public sealed class EvaluatorOptions
     /// 置为 <see langword="false"/> 时所有公式走树遍历，适用于 NativeAOT、iOS 等禁止动态代码的环境。
     /// </summary>
     public bool EnableJit { get; init; } = true;
+
+    /// <summary>
+    /// 公式允许的最大嵌套层数（括号 / 一元运算 / 函数参数 / <c>if</c> / 字符串插值），默认 128，取值范围 1～512。
+    /// </summary>
+    /// <remarks>
+    /// 递归下降解析器每嵌套一层就占用一层调用栈；不设上限时，约 1500 层以上的嵌套会触发
+    /// StackOverflowException 并直接终止进程（该异常无法捕获）。超限时抛出 <see cref="ParserException"/>。
+    /// </remarks>
+    public int MaxNestingDepth { get; init; } = 128;
 }

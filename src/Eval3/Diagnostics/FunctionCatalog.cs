@@ -30,7 +30,9 @@ public static class FunctionCatalog
         Type type = library as Type ?? library.GetType();
         var descriptors = new List<FunctionDescriptor>(32);
 
-        foreach (MemberInfo member in type.GetMembers(SearchFlags))
+        // 以 Type 注册的静态库只暴露静态成员（实例库同时暴露实例成员与静态成员）。
+        BindingFlags flags = library is Type ? SearchFlags & ~BindingFlags.Instance : SearchFlags;
+        foreach (MemberInfo member in type.GetMembers(flags))
         {
             switch (member)
             {

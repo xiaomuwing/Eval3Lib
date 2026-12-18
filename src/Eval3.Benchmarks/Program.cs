@@ -147,7 +147,6 @@ internal static class Program
 
         ParallelThroughput(engine, legacyEngine, functionFormula, iterations);
         return 0;
-        return 0;
     }
 
     private static void Print(List<BenchmarkResult> results)

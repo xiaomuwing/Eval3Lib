@@ -153,7 +153,7 @@ internal static class ExpressionFactory
             case TokenType.OperatorGe:
                 return new BinaryExpression(
                     left,
-                    new ComparisonOperator(SymbolOf(tokenType), KindOf(tokenType), SelectComparer(left, right)),
+                    new ComparisonOperator(SymbolOf(tokenType), KindOf(tokenType), SelectComparer(parser, tokenType, left, right, position)),
                     right,
                     source);
         }
@@ -220,33 +220,30 @@ internal static class ExpressionFactory
         _ => ComparisonKind.GreaterThanOrEqual,
     };
 
-    private static Func<object?, object?, int> SelectComparer(Expression left, Expression right)
+    private static Func<object?, object?, int> SelectComparer(
+        Parser parser,
+        TokenType tokenType,
+        Expression left,
+        Expression right,
+        int position)
     {
-        if (left.EvalType == EvalType.Number && right.EvalType == EvalType.Number)
+        EvalType leftType = left.EvalType;
+        EvalType rightType = right.EvalType;
+
+        // 两侧静态类型都已知但不一致时直接报错：退化成文本序号比较会得到似是而非的结果
+        // （例如 5 > "10" 为真、#2024-01-31# > 5 为假），必须让公式作者显式转换。
+        // 含 Object / Unknown 的一侧在运行期才知道实际类型，交给 Dynamic 比较器。
+        if (leftType != rightType
+            && leftType is not (EvalType.Object or EvalType.Unknown)
+            && rightType is not (EvalType.Object or EvalType.Unknown))
         {
-            return Comparisons.Numeric;
+            throw parser.Error(
+                $"比较运算符 {SymbolOf(tokenType)} 不能应用于 {leftType} 和 {rightType}；请先把两侧转换成相同类型",
+                position);
         }
 
-        if (left.EvalType == EvalType.Date && right.EvalType == EvalType.Date)
-        {
-            return Comparisons.Date;
-        }
-
-        if (left.EvalType == EvalType.Boolean && right.EvalType == EvalType.Boolean)
-        {
-            return Comparisons.Boolean;
-        }
-
-        if (left.SystemType == typeof(decimal) || right.SystemType == typeof(decimal))
-        {
-            return Comparisons.Decimal;
-        }
-
-        if (left.SystemType == typeof(long) && right.SystemType == typeof(long))
-        {
-            return Comparisons.Long;
-        }
-
-        return Comparisons.Text;
+        return leftType is EvalType.Object or EvalType.Unknown || rightType is EvalType.Object or EvalType.Unknown
+            ? Comparisons.Dynamic
+            : Comparisons.Select(leftType, left.SystemType, rightType, right.SystemType);
     }
 }

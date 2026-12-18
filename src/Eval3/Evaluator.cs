@@ -34,6 +34,11 @@ public sealed class Evaluator
             throw new ArgumentOutOfRangeException(nameof(options), "MaxCacheSize 必须大于 0");
         }
 
+        if (options.MaxNestingDepth is < 1 or > 512)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "MaxNestingDepth 必须在 1～512 之间");
+        }
+
         Options = options;
         _formulaCache = new FormulaCache(options.MaxCacheSize);
         _parseCache = new ExpressionCache(options.MaxCacheSize);
@@ -63,8 +68,9 @@ public sealed class Evaluator
     internal MemberResolver Resolver => _resolver;
 
     /// <summary>
-    /// 注册函数库 / 变量容器。传入实例时使用实例成员，传入静态类 <see cref="Type"/> 时使用静态成员；
+    /// 注册函数库 / 变量容器。传入实例时使用实例成员，传入静态类 <see cref="Type"/> 时只使用静态成员；
     /// 实现 <see cref="IVariableBag"/> 的对象可提供公式变量。
+    /// 注册内容变化后已缓存的公式会自动作废。
     /// </summary>
     public void AddEnvironmentFunctions(object? target)
     {
@@ -74,6 +80,7 @@ public sealed class Evaluator
         }
 
         _functions.Add(target);
+        InvalidateCaches();
     }
 
     /// <summary>注册多个函数库 / 变量容器。</summary>
@@ -86,11 +93,31 @@ public sealed class Evaluator
         }
     }
 
-    /// <summary>移除函数库 / 变量容器。</summary>
-    public bool RemoveEnvironmentFunctions(object? target) => target is not null && _functions.Remove(target);
+    /// <summary>移除函数库 / 变量容器；已缓存的公式会自动作废。</summary>
+    public bool RemoveEnvironmentFunctions(object? target)
+    {
+        if (target is null || !_functions.Remove(target))
+        {
+            return false;
+        }
 
-    /// <summary>清空已注册的函数库 / 变量容器。</summary>
-    public void ClearEnvironmentFunctions() => _functions.Clear();
+        InvalidateCaches();
+        return true;
+    }
+
+    /// <summary>清空已注册的函数库 / 变量容器；已缓存的公式会自动作废。</summary>
+    public void ClearEnvironmentFunctions()
+    {
+        _functions.Clear();
+        InvalidateCaches();
+    }
+
+    /// <summary>注册内容变化后作废公式与 AST 缓存（已编译公式绑定了解析期的成员，不能再复用）。</summary>
+    private void InvalidateCaches()
+    {
+        _formulaCache.Clear();
+        _parseCache.Clear();
+    }
 
     /// <summary>解析公式为表达式树；启用 <see cref="EvaluatorOptions.EnableParseCache"/> 时复用不可变 AST。</summary>
     public Expression Parse(string? formula)

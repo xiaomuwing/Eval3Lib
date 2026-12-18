@@ -131,7 +131,7 @@ public sealed class MethodCallExpression : Expression
     private static readonly MethodInfo RequireNumericMethod = typeof(MethodCallExpression)
         .GetMethod(nameof(RequireNumeric), BindingFlags.NonPublic | BindingFlags.Static)!;
 
-    /// <summary>读取变量实参并转成数值；为 <see langword="null"/> 时保持原有的转换异常行为。</summary>
+    /// <summary>读取变量实参并转成数值；为 <see langword="null"/> 时按 0 处理（与 <see cref="ValueConvert.ConvertTo"/> 一致）。</summary>
     private static double RequireNumeric(ITypedValue variable) =>
         (double)ValueConvert.ConvertTo(variable.Value, typeof(double))!;
 

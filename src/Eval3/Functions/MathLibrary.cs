@@ -222,14 +222,34 @@ public static class MathLibrary
     {
         return str.TrimEnd();
     }
+    /// <summary>左侧补齐到指定长度：PadLeft("7", 3, "0") = "007"。</summary>
+    [Description("左侧补齐到指定长度：PadLeft(\"7\", 3, \"0\") = \"007\"")]
     public static string PadLeft(string str, int wantedlen, string addedchar)
     {
-        while ((str.Length < wantedlen))
+        if (str is null)
         {
-            str = (addedchar + str);
-            // Warning!!! Optional parameters not supported
+            return string.Empty;
         }
-        return str;
+
+        if (wantedlen <= str.Length)
+        {
+            return str;
+        }
+
+        // 填充串为空时无法补齐：旧实现会陷入死循环。
+        if (string.IsNullOrEmpty(addedchar))
+        {
+            throw new ArgumentException("填充字符不能为空", nameof(addedchar));
+        }
+
+        if (addedchar.Length == 1)
+        {
+            return str.PadLeft(wantedlen, addedchar[0]);
+        }
+
+        // 多字符填充串按整串重复，保留旧实现的「宁可多补、不截断」语义，但不再逐次拼接（O(n)）。
+        int repeat = (wantedlen - str.Length - 1) / addedchar.Length + 1;
+        return string.Concat(Enumerable.Repeat(addedchar, repeat)) + str;
     }
     public static double Mod(double x, double y)
     {
@@ -248,11 +268,11 @@ public static class MathLibrary
     }
     public static string Lower(string value)
     {
-        return value.ToLower();
+        return value.ToLowerInvariant();
     }
     public static string Upper(string value)
     {
-        return value.ToUpper();
+        return value.ToUpperInvariant();
     }
     public static string WCase(string value)
     {
@@ -260,7 +280,7 @@ public static class MathLibrary
         {
             return "";
         }
-        return (value.Substring(0, 1).ToUpper() + value.Substring(1).ToLower());
+        return (value.Substring(0, 1).ToUpperInvariant() + value.Substring(1).ToLowerInvariant());
     }
     public static DateTime Date(int year, int month, int day)
     {
@@ -309,31 +329,59 @@ public static class MathLibrary
         return str.Length;
     }
 
-    public static int Trunc(double value, int prec)
-    {
-        value = (value - (0.5 / Math.Pow(10, prec)));
-        // Warning!!! Optional parameters not supported
-        return (int)(Math.Round(value, prec));
-    }
+    /// <summary>向零截断到指定小数位：Trunc(3.14159, 2) = 3.14、Trunc(-3.9, 0) = -3。</summary>
+    [Description("向零截断到指定小数位：Trunc(3.14159, 2) = 3.14、Trunc(-3.9, 0) = -3")]
+    public static double Trunc(double value, int prec) =>
+        Math.Round(value, Math.Clamp(prec, 0, 15), MidpointRounding.ToZero);
+    /// <summary>转成数值（按不变文化解析文本）：Dec("3.14") = 3.14。</summary>
+    [Description("转成数值（按不变文化解析文本）：Dec(\"3.14\") = 3.14")]
     public static double Dec(object value)
     {
-        return (double)(value);
+        return ValueConvert.ToDouble(value);
     }
+    /// <summary>四舍五入到整数（按不变文化解析文本）：Round("3.6") = 4。</summary>
+    [Description("四舍五入到整数（按不变文化解析文本）：Round(\"3.6\") = 4")]
     public static double Round(object value)
     {
-        return Math.Round((double)(value));
+        return Math.Round(ValueConvert.ToDouble(value));
     }
+    /// <summary>区间端点的最大绝对值：换算到 1e-6 的整数格后仍须落在 <see cref="int"/> 范围内。</summary>
+    private const double MaxRandomBound = 2000d;
+
+    /// <summary>区间 [min, max) 内的随机数，精确到 1e-6；min &gt; max 时抛异常。</summary>
+    [Description("区间 [min, max) 内的随机数：RandomX(0, 1)")]
     [Impure]
     public static double RandomX(object valueMin, object valueMax)
     {
-        Random r = new Random(Guid.NewGuid().GetHashCode());
-        int min, max;
-        _ = double.TryParse(valueMin.ToString(), out double minD);
-        _ = double.TryParse(valueMax.ToString(), out double maxD);
-        min = (int)(minD * 1000000d);
-        max = (int)(maxD * 1000000d);
-        double result = (r.Next(min, max)) / 1000000d;
-        return result;
+        // 用不变文化换算，避免文本实参在逗号小数点的区域设置下被解析成别的数值。
+        double min = ValueConvert.ToDouble(valueMin);
+        double max = ValueConvert.ToDouble(valueMax);
+        if (!IsFiniteWithin(min) || !IsFiniteWithin(max))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(valueMin), $"RandomX 的区间端点必须是有限数值，且绝对值不超过 {MaxRandomBound}");
+        }
+
+        if (min > max)
+        {
+            throw new ArgumentException($"RandomX 的下限 {min} 不能大于上限 {max}", nameof(valueMin));
+        }
+
+        // 换算到 1e-6 的整数格：下限向上取整、上限向下取整，结果一定落在 [min, max) 内。
+        // 旧实现直接 (int) 截断，而 0.29 * 1e6 = 289999.99999999994，会返回低于下限的 0.289999；
+        // NaN / 超大值的 (int) 强转结果未定义。
+        int low = (int)Math.Ceiling(min * 1000000d - 1e-6d);
+        int high = (int)Math.Floor(max * 1000000d + 1e-6d);
+        if (high <= low)
+        {
+            // 区间宽度不足 1e-6（或两端相等）：没有可取的格点，直接返回下限。
+            return min;
+        }
+
+        return new Random(Guid.NewGuid().GetHashCode()).Next(low, high) / 1000000d;
+
+        static bool IsFiniteWithin(double value) =>
+            !double.IsNaN(value) && !double.IsInfinity(value) && Math.Abs(value) <= MaxRandomBound;
     }
     public static string Chr(int c)
     {
@@ -356,10 +404,11 @@ public static class MathLibrary
 
         return Math.Pow(Base, pexp);
     }
+    /// <summary>按分隔串切分：Split("a--b", "--") = {"a", "b"}。</summary>
+    [Description("按分隔串切分：Split(\"a--b\", \"--\") = {\"a\", \"b\"}")]
     public static string[] Split(string s, string delimiter)
     {
-        return s.Split(delimiter[0]);
-        // Warning!!! Optional parameters not supported
+        return s.Split(delimiter, StringSplitOptions.None);
     }
     public static DBNull DbNull()
     {
@@ -403,7 +452,7 @@ public static class MathLibrary
                                                 22621,22656,22691,22726,22761,22796,22831,22866,22902,22937,22972,23007,23042,23077,23112,23147,23182,23217,23252,23287,
                                                 23321,23356,23391,23426,23461,23496,23531,23566,23600,23635,23670,23705,23740,23774,23809,23844,23879,23913,23948,23983,
                                                 24018,24052,24087,24122,24156,24191,24226,24260,24295,24329,24364,24399,24433,24468,24502,24537,24571,24606,24640,24675,
-                                                24709,24744,24778,24813,24847,24881,24916,24950,24585,25019,25053,25088,25122,25156,25191,25225,25259,25293,25328,25362,
+                                                24709,24744,24778,24813,24847,24881,24916,24950,24985,25019,25053,25088,25122,25156,25191,25225,25259,25293,25328,25362,
                                                 25396,25430,25465,25499,25533,25567,25601,25635,25670,25704,25738,25772,25806,25840,25874,25908,25942,25976,26010,26044,
                                                 26078,26112,26146,26180,26214,26248,26282,26316,26350,26384,26418,26452,26486,26520,26553,26587,26621,26655,26689,26722,
                                                 26756,26790,26824,26857,26891,26925,26959,26992,27026,27060,27093,27127,27161,27194,27228,27261,27295,27329,27362,27396,
@@ -416,49 +465,47 @@ public static class MathLibrary
                                                 31371,31403,31435,31467,31499,31531,31564,31596,31628,31660,31692,31724,31756,31788,31820,31852,31884,31916,31948,31980,
                                                 32012,32043,32075,32107,32139,32171,32203,32235,32267,32298,32330,32362,32394,32426,32457,32489,32521,32553,32584,32616,
                                                 32648,32679,32711,32743,32774,32806,32838,32869,32901,32932,32964,32996,33027,33059,33090,33122,33153,33185,33216,33248,33279};
+    /// <summary>PT100 铂电阻阻值（Ω）换算温度（℃）；超出 -200～660 ℃ 范围时返回 -1000。</summary>
+    [Description("PT100 阻值（Ω）换算温度（℃）：ResistanceToTemp(100) = 0；超范围返回 -1000")]
     public static double ResistanceToTemp(double v)
     {
         v *= 100;
 
         int low = 0;
-        double a;
-        int mid;
-        int high = 860;
+        int high = pt100_table.Length - 1;
 
-        if ((v < pt100_table[0]) || (v > pt100_table[high]))
+        if ((v < pt100_table[low]) || (v > pt100_table[high]))
         {
             return -1000;
         }
-        try
-        {
-            while (high >= low)
-            {
-                mid = (high + low) / 2;
 
-                if (v >= pt100_table[mid])
+        // 上端点没有 mid + 1 可供插值，单独返回。
+        if (v == pt100_table[high])
+        {
+            return high - 200;
+        }
+
+        // 查表区间内 v < table[high]，因此 v >= table[mid] 时必有 mid < high，不会越界。
+        while (low <= high)
+        {
+            int mid = low + (high - low) / 2;
+
+            if (v >= pt100_table[mid])
+            {
+                if (v < pt100_table[mid + 1])
                 {
-                    if (v < pt100_table[mid + 1])
-                    {
-                        a = v - pt100_table[mid];
-                        a /= (pt100_table[mid + 1] - pt100_table[mid]);
-                        a = a + mid - 200;
-                        return a;
-                    }
-                    else
-                    {
-                        low = mid + 1;
-                    }
+                    double a = (v - pt100_table[mid]) / (pt100_table[mid + 1] - pt100_table[mid]);
+                    return a + mid - 200;
                 }
-                else if (v < pt100_table[mid])
-                {
-                    high = mid - 1;
-                }
+
+                low = mid + 1;
+            }
+            else
+            {
+                high = mid - 1;
             }
         }
-        catch
-        {
-            return -1000;
-        }
+
         return -1000;
     }
 

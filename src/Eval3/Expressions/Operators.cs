@@ -255,6 +255,59 @@ internal static class Comparisons
     public static readonly Func<object?, object?, int> Long =
         static (left, right) => Convert.ToInt64(left, System.Globalization.CultureInfo.InvariantCulture)
             .CompareTo(Convert.ToInt64(right, System.Globalization.CultureInfo.InvariantCulture));
+
+    /// <summary>
+    /// 操作数静态类型未知（<see cref="EvalType.Object"/>）时按运行期类型选择比较器：
+    /// 两侧同为数值 / 日期 / 布尔时精确比较，否则退回文本比较。
+    /// </summary>
+    public static readonly Func<object?, object?, int> Dynamic = static (left, right) =>
+        Select(
+            TypeTable.GetEvalType(left), left?.GetType() ?? typeof(object),
+            TypeTable.GetEvalType(right), right?.GetType() ?? typeof(object))(left, right);
+
+    /// <summary>
+    /// 按两侧的逻辑类型与静态类型选择比较器。
+    /// 数值之间：long 对 long 用 64 位整数比较；decimal 与整数之间用十进制比较（都不丢精度）；
+    /// 其余（double / float，以及 decimal 与 double 混合）用 double 比较。
+    /// </summary>
+    public static Func<object?, object?, int> Select(
+        EvalType leftType,
+        Type leftSystemType,
+        EvalType rightType,
+        Type rightSystemType)
+    {
+        if (leftType == EvalType.Number && rightType == EvalType.Number)
+        {
+            if (leftSystemType == typeof(long) && rightSystemType == typeof(long))
+            {
+                return Long;
+            }
+
+            if (IsExactDecimal(leftSystemType) && IsExactDecimal(rightSystemType))
+            {
+                return Decimal;
+            }
+
+            return Numeric;
+        }
+
+        if (leftType == EvalType.Date && rightType == EvalType.Date)
+        {
+            return Date;
+        }
+
+        if (leftType == EvalType.Boolean && rightType == EvalType.Boolean)
+        {
+            return Boolean;
+        }
+
+        return Text;
+    }
+
+    private static bool IsExactDecimal(Type type) =>
+        type == typeof(decimal) || Type.GetTypeCode(type) is
+            TypeCode.Int64 or TypeCode.Int32 or TypeCode.Int16 or TypeCode.Byte or
+            TypeCode.SByte or TypeCode.UInt16 or TypeCode.UInt32 or TypeCode.UInt64;
 }
 
 /// <summary>运算符实例表。</summary>

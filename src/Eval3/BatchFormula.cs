@@ -3,7 +3,7 @@ namespace Eval3;
 /// <summary>
 /// 列式批量求值公式：把数值公式编译成
 /// <c>(double[][] columns, double[] output, int count)</c>，
-/// 一次循环算完 <paramref name="count"/> 个采样，避免逐点委托调用。
+/// 一次循环算完 <c>count</c> 个采样，避免逐点委托调用。
 /// </summary>
 public sealed class BatchFormula
 {

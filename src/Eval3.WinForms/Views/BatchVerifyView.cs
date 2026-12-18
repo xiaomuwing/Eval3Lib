@@ -217,21 +217,39 @@ internal sealed class BatchVerifyView : ViewBase
         {
             builder
                 .Append(row.Index).Append(',')
-                .Append(Escape(row.Formula)).Append(',')
-                .Append(Escape(row.Expected)).Append(',')
-                .Append(Escape(row.Actual)).Append(',')
+                .Append(EscapeCsv(row.Formula)).Append(',')
+                .Append(EscapeCsv(row.Expected)).Append(',')
+                .Append(EscapeCsv(row.Actual)).Append(',')
                 .Append(row.Status).Append(',')
                 .Append(row.ElapsedText).Append(',')
-                .Append(Escape(row.Note))
+                .Append(EscapeCsv(row.Note))
                 .AppendLine();
         }
 
         File.WriteAllText(dialog.FileName, builder.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
         MessageBox.Show(this, "已导出：" + dialog.FileName, "批量验算", MessageBoxButtons.OK, MessageBoxIcon.Information);
+    }
 
-        static string Escape(string value) => value.Contains(',', StringComparison.Ordinal) || value.Contains('"', StringComparison.Ordinal)
-            ? "\"" + value.Replace("\"", "\"\"", StringComparison.Ordinal) + "\""
+    /// <summary>按 RFC 4180 转义 CSV 字段，并防止以 <c>= + - @</c> 开头的字段被表格软件当成公式执行。</summary>
+    internal static string EscapeCsv(string value)
+    {
+        if (value.Length == 0)
+        {
+            return value;
+        }
+
+        // 纯数值（如 -5、-1,234.00）不加前缀，保持数值列仍可参与计算。
+        string trimmed = value.TrimStart();
+        bool formulaLike = trimmed.Length > 0 && trimmed[0] is '=' or '+' or '-' or '@';
+        if (!formulaLike && value.AsSpan().IndexOfAny(",\"\r\n".AsSpan()) < 0)
+        {
+            return value;
+        }
+
+        string text = formulaLike && !double.TryParse(value, NumberStyles.Any, CultureInfo.InvariantCulture, out _)
+            ? "'" + value
             : value;
+        return "\"" + text.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"";
     }
 
     private async Task RunAsync()
@@ -265,6 +283,7 @@ internal sealed class BatchVerifyView : ViewBase
 
         var stopwatch = Stopwatch.StartNew();
         EvaluationOutcome?[] results;
+        string? failure = null;
         try
         {
             results = await Task.Run(
@@ -300,6 +319,23 @@ internal sealed class BatchVerifyView : ViewBase
         {
             results = new EvaluationOutcome?[targets.Count];
         }
+#pragma warning disable CA1031
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            // 非取消类异常（并行调度失败、内存不足等）不能让界面停在「运行中」状态。
+            results = new EvaluationOutcome?[targets.Count];
+            failure = ex.Message;
+        }
+        finally
+        {
+            // 无论成功、取消还是异常，都在这里恢复界面状态。
+            _running = false;
+            _startButton.Enabled = true;
+            _stopButton.Enabled = false;
+            _cancellation?.Dispose();
+            _cancellation = null;
+        }
 
         stopwatch.Stop();
 
@@ -334,7 +370,7 @@ internal sealed class BatchVerifyView : ViewBase
                 {
                     row.Status = "已计算";
                 }
-                else if (IsMatch(row.Expected, outcome))
+                else if (ValueMatch.Matches(row.Expected, outcome.Value))
                 {
                     row.Status = "通过";
                     passed++;
@@ -342,7 +378,8 @@ internal sealed class BatchVerifyView : ViewBase
                 else
                 {
                     row.Status = "不一致";
-                    row.Note = $"期望 {row.Expected}，实际 {row.Actual}";
+                    // 实际值按完整精度写出：展示列只有两位小数，看不出第三位之后的差异。
+                    row.Note = $"期望 {row.Expected}，实际 {ValueMatch.Describe(outcome.Value)}";
                     mismatch++;
                 }
             }
@@ -350,13 +387,12 @@ internal sealed class BatchVerifyView : ViewBase
             row.RaiseAll();
         }
 
-        _running = false;
-        _startButton.Enabled = true;
-        _stopButton.Enabled = false;
-        _cancellation?.Dispose();
-        _cancellation = null;
         _progress.Value = 100;
         UpdateSummary(targets.Count, passed, mismatch, errors, stopwatch.Elapsed);
+        if (failure is not null)
+        {
+            _summary.Text = "验算出错：" + failure;
+        }
     }
 
     private void UpdateSummary(int total, int passed, int mismatch, int errors, TimeSpan elapsed)
@@ -374,23 +410,6 @@ internal sealed class BatchVerifyView : ViewBase
             ? int.Parse(text, CultureInfo.InvariantCulture)
             : Environment.ProcessorCount,
     };
-
-    private static bool IsMatch(string expected, EvaluationOutcome outcome)
-    {
-        string actual = outcome.Result;
-        if (double.TryParse(expected, NumberStyles.Any, CultureInfo.InvariantCulture, out double expectedNumber)
-            && double.TryParse(actual, NumberStyles.Any, CultureInfo.InvariantCulture, out double actualNumber))
-        {
-            if (double.IsNaN(expectedNumber))
-            {
-                return double.IsNaN(actualNumber);
-            }
-
-            return Math.Abs(expectedNumber - actualNumber) <= Math.Max(1e-9, Math.Abs(expectedNumber) * 1e-9);
-        }
-
-        return string.Equals(expected.Trim(), actual.Trim(), StringComparison.OrdinalIgnoreCase);
-    }
 
     private void OnCellFormatting(object? sender, DataGridViewCellFormattingEventArgs e)
     {

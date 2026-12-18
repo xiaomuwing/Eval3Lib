@@ -144,9 +144,14 @@ public static class ValueConvert
     /// <summary>热路径专用：值已是 <see cref="double"/> 时零分支返回。</summary>
     public static double AsDouble(object? value) => value is double d ? d : ToDouble(value);
 
-    /// <summary>转换为字符串（原始 ToString，用于 <c>&amp;</c> 连接运算）。</summary>
-    public static string ToText(object? value) =>
-        value is null ? string.Empty : value as string ?? Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty;
+    /// <summary>转换为字符串（用于 <c>&amp;</c> 连接运算与文本形参）；日期输出为 ISO 形式。</summary>
+    public static string ToText(object? value) => value switch
+    {
+        null => string.Empty,
+        string text => text,
+        DateTime date => FormatDate(date),
+        _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty,
+    };
 
     private static double ParseDouble(string text) =>
         double.TryParse(text, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out double result)
@@ -155,7 +160,8 @@ public static class ValueConvert
 
     /// <summary>
     /// 展示用格式化（等价于 VB 版本的 <c>Evaluator.ConvertToString</c>）：
-    /// 日期带时间则输出完整时间，否则只输出日期；数值按含千分位的格式输出。
+    /// 日期输出为 ISO 形式（<c>yyyy-MM-dd</c>，带时间时 <c>yyyy-MM-dd HH:mm:ss</c>）；
+    /// 数值按含千分位的格式输出。全部使用不变文化，与运行机器的区域设置无关。
     /// </summary>
     public static string ConvertToString(object? value)
     {
@@ -168,9 +174,15 @@ public static class ValueConvert
             case bool b:
                 return b ? "True" : "False";
             case DateTime date:
-                return date.TimeOfDay.TotalMilliseconds > 0
-                    ? date.ToString(CultureInfo.InvariantCulture)
-                    : date.ToShortDateString();
+                return FormatDate(date);
+            case DateTimeOffset offset:
+                return offset.ToString("yyyy-MM-dd HH:mm:ss zzz", CultureInfo.InvariantCulture);
+            case char character:
+                return character.ToString();
+            case DBNull:
+                return string.Empty;
+            case Enum enumeration:
+                return enumeration.ToString();
             case decimal dec:
                 return dec.ToString("#,##0.00", CultureInfo.InvariantCulture);
             case long integer:
@@ -180,11 +192,25 @@ public static class ValueConvert
             case float flo:
                 return FormatNumber(flo);
             case IConvertible convertible when value is not bool:
-                return FormatNumber(convertible.ToDouble(CultureInfo.InvariantCulture));
+                try
+                {
+                    return FormatNumber(convertible.ToDouble(CultureInfo.InvariantCulture));
+                }
+                catch (InvalidCastException)
+                {
+                    // 不是数值的 IConvertible（如自定义结构）：退回自身的文本表示。
+                    return value.ToString() ?? string.Empty;
+                }
+
             default:
                 return value.ToString() ?? string.Empty;
         }
     }
+
+    private static string FormatDate(DateTime date) =>
+        date.TimeOfDay.TotalMilliseconds > 0
+            ? date.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
+            : date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
     private static string FormatNumber(double value)
     {
@@ -239,7 +265,14 @@ public static class ValueConvert
         return new string(buffer[position..]);
     }
 
-    /// <summary>按目标参数类型转换（供反射调用使用），类型已匹配时零开销返回。</summary>
+    /// <summary>
+    /// 按目标参数类型转换（供反射调用使用），类型已匹配时零开销返回。
+    /// </summary>
+    /// <remarks>
+    /// <see langword="null"/> 统一按目标类型的默认值处理（数值 0、<see langword="false"/>、
+    /// <see cref="DateTime.MinValue"/>、枚举 0…；引用类型与可空类型仍为 <see langword="null"/>），
+    /// 与运算符对 null 的处理保持一致。空值因此可以在公式里用 <c>= 0</c> 判断。
+    /// </remarks>
     public static object? ConvertTo(object? value, Type targetType)
     {
         if (targetType == typeof(object))
@@ -254,7 +287,7 @@ public static class ValueConvert
                 return null;
             }
 
-            throw new InvalidCastException($"无法将 null 转换为 {targetType.Name}");
+            return DefaultOf(targetType);
         }
 
         if (targetType.IsInstanceOfType(value))
@@ -281,5 +314,45 @@ public static class ValueConvert
         }
 
         return Convert.ChangeType(value, targetType, CultureInfo.InvariantCulture);
+    }
+
+    private static object? DefaultOf(Type type)
+    {
+        if (type == typeof(double))
+        {
+            return 0d;
+        }
+
+        if (type == typeof(float))
+        {
+            return 0f;
+        }
+
+        if (type == typeof(decimal))
+        {
+            return 0m;
+        }
+
+        if (type == typeof(int))
+        {
+            return 0;
+        }
+
+        if (type == typeof(long))
+        {
+            return 0L;
+        }
+
+        if (type == typeof(bool))
+        {
+            return false;
+        }
+
+        if (type == typeof(DateTime))
+        {
+            return default(DateTime);
+        }
+
+        return Activator.CreateInstance(type);
     }
 }

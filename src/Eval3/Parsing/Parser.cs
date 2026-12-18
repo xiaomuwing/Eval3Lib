@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Reflection;
 
 namespace Eval3;
@@ -24,22 +25,26 @@ internal sealed class Parser
     private readonly string _text;
     private readonly string _rootFormula;
     private readonly int _offset;
+    private readonly int _maxDepth;
     private readonly Tokenizer _tokenizer;
     private readonly Stack<List<Expression>> _parameterPool = new();
     private Token _current;
     private int _lastEnd;
+    private int _depth;
 
     public Parser(Evaluator evaluator, string text)
-        : this(evaluator, text, text, 0)
+        : this(evaluator, text, text, 0, 0, evaluator.Options.MaxNestingDepth)
     {
     }
 
-    private Parser(Evaluator evaluator, string text, string rootFormula, int offset)
+    private Parser(Evaluator evaluator, string text, string rootFormula, int offset, int depth, int maxDepth)
     {
         _evaluator = evaluator;
         _text = text;
         _rootFormula = rootFormula;
         _offset = offset;
+        _depth = depth;
+        _maxDepth = maxDepth;
         _tokenizer = new Tokenizer(this, text);
     }
 
@@ -66,10 +71,19 @@ internal sealed class Parser
         return result;
     }
 
-    /// <summary>解析插值字符串中的子表达式。</summary>
+    /// <summary>
+    /// 解析插值字符串中的子表达式。
+    /// 插值会经由「词法 → 子解析器 → 词法」层层嵌套，中间不经过 <see cref="ParseExpr"/>，
+    /// 因此这里单独计一层深度，避免多层插值绕过深度上限。
+    /// </summary>
     internal Expression ParseSubExpression(string text, int offset)
     {
-        var parser = new Parser(_evaluator, text, _rootFormula, _offset + offset);
+        if (_depth >= _maxDepth)
+        {
+            throw Error($"表达式嵌套层数超过上限 {_maxDepth}", offset);
+        }
+
+        var parser = new Parser(_evaluator, text, _rootFormula, _offset + offset, _depth + 1, _maxDepth);
         return parser.Parse();
     }
 
@@ -85,7 +99,7 @@ internal sealed class Parser
             return expression;
         }
 
-        if (expression.CanReturn(targetType))
+        if (IsConvertible(expression.EvalType, targetType) && expression.CanReturn(targetType))
         {
             return new ConvertExpression(expression, targetType);
         }
@@ -93,25 +107,41 @@ internal sealed class Parser
         throw Error($"无法把 {expression.Name} 转换为 {targetType}", position);
     }
 
-    private Expression CreateNumberLiteral()
+    /// <summary>
+    /// 日期与数值 / 布尔之间不存在有意义的转换（运行期必然抛 InvalidCastException），解析期直接拒绝；
+    /// 其余转换（转数值 / 布尔 / 文本 / 日期）由转换节点在运行期完成。
+    /// </summary>
+    private static bool IsConvertible(EvalType from, EvalType to) =>
+        !(from == EvalType.Date && to is EvalType.Number or EvalType.Boolean)
+        && !(to == EvalType.Date && from is EvalType.Number or EvalType.Boolean);
+
+    private ConstantExpression CreateNumberLiteral()
     {
-        if (_evaluator.Options.NumericMode == NumericMode.Decimal)
+        NumericMode mode = _evaluator.Options.NumericMode;
+        if (mode == NumericMode.Double)
         {
-            return ConstantExpression.Decimal((decimal)_current.Number, SourceOf(_current));
+            return ConstantExpression.Number(_current.Number, SourceOf(_current));
         }
 
-        if (_evaluator.Options.NumericMode == NumericMode.Integer
-            && _current.Length > 0
-            && long.TryParse(
-                _text.AsSpan(_current.Start, _current.Length),
-                System.Globalization.NumberStyles.Integer,
-                System.Globalization.CultureInfo.InvariantCulture,
-                out long integer))
+        ReadOnlySpan<char> span = _text.AsSpan(_current.Start, _current.Length);
+
+        if (mode == NumericMode.Decimal)
+        {
+            // 直接按十进制解析字面量，避免经 double 中转丢精度；超出 decimal 范围时退回 double 换算。
+            return decimal.TryParse(span, NumberStyles.Float, CultureInfo.InvariantCulture, out decimal exact)
+                ? ConstantExpression.Decimal(exact, SourceOf(_current))
+                : ConstantExpression.Decimal((decimal)_current.Number, SourceOf(_current));
+        }
+
+        // Integer：整数字面量走 long；超出 long 范围（或带小数点 / 指数）时用 decimal 保持精确。
+        if (long.TryParse(span, NumberStyles.Integer, CultureInfo.InvariantCulture, out long integer))
         {
             return ConstantExpression.Integer(integer, SourceOf(_current));
         }
 
-        return ConstantExpression.Number(_current.Number, SourceOf(_current));
+        return decimal.TryParse(span, NumberStyles.Float, CultureInfo.InvariantCulture, out decimal fallback)
+            ? ConstantExpression.Decimal(fallback, SourceOf(_current))
+            : ConstantExpression.Number(_current.Number, SourceOf(_current));
     }
 
     private void NextToken()
@@ -134,11 +164,34 @@ internal sealed class Parser
     }
 
     /// <summary>
+    /// 表达式解析入口：先做嵌套深度检查，再进入解析主体。
+    /// 递归下降每嵌套一层（括号 / 一元运算 / 参数 / if / 插值）就多占用一层调用栈，
+    /// 不设上限时深层嵌套会触发无法捕获的 StackOverflowException。
+    /// </summary>
+    private Expression? ParseExpr(Expression? leftContext, Priority priority, TokenType enclosingOperator)
+    {
+        if (_depth >= _maxDepth)
+        {
+            throw Error($"表达式嵌套层数超过上限 {_maxDepth}", _current.Start);
+        }
+
+        _depth++;
+        try
+        {
+            return ParseExprCore(leftContext, priority, enclosingOperator);
+        }
+        finally
+        {
+            _depth--;
+        }
+    }
+
+    /// <summary>
     /// 表达式解析主体。
     /// <paramref name="leftContext"/> 为所在二元运算的左操作数（供 <c>%</c> 使用），
     /// <paramref name="enclosingOperator"/> 为触发本次递归的运算符。
     /// </summary>
-    private Expression? ParseExpr(Expression? leftContext, Priority priority, TokenType enclosingOperator)
+    private Expression? ParseExprCore(Expression? leftContext, Priority priority, TokenType enclosingOperator)
     {
         Expression? valueLeft = null;
 
@@ -445,7 +498,7 @@ internal sealed class Parser
         }
     }
 
-    private List<Expression>? RentParameters() =>
+    private List<Expression> RentParameters() =>
         _parameterPool.Count > 0 ? _parameterPool.Pop() : new List<Expression>(4);
 
     private void ReturnParameters(List<Expression> parameters)
@@ -551,9 +604,10 @@ internal sealed class Parser
                 object? current = functions;
                 while (current is not null)
                 {
-                    Type libraryType = current as Type ?? current.GetType();
-                    object? libraryInstance = current as Type is null ? current : null;
-                    result = TryGetLocalFunction(libraryInstance, libraryType, funcName, parameters, callType, source, position);
+                    // 以 Type 注册的静态库只有静态成员可用；实例库同时暴露实例成员与静态成员。
+                    result = current is Type staticLibrary
+                        ? TryGetLocalFunction(null, staticLibrary, funcName, parameters, callType, source, position, staticOnly: true)
+                        : TryGetLocalFunction(current, current.GetType(), funcName, parameters, callType, source, position);
                     if (result is not null)
                     {
                         break;
@@ -594,7 +648,8 @@ internal sealed class Parser
         IReadOnlyList<Expression>? parameters,
         CallType callType,
         string source,
-        int position)
+        int position,
+        bool staticOnly = false)
     {
         // 变量容器优先：容器内的变量名不受容器自身公共成员（如 Count）干扰。
         if (baseObject is IVariableBag bag && (parameters is null || parameters.Count == 0))
@@ -607,7 +662,7 @@ internal sealed class Parser
         }
 
         MemberInfo? member = MemberResolver.SelectBest(
-            _evaluator.Resolver.GetMembers(baseType, funcName, !_evaluator.CaseSensitive),
+            _evaluator.Resolver.GetMembers(baseType, funcName, !_evaluator.CaseSensitive, staticOnly),
             parameters);
 
         if (member is not null)
@@ -620,6 +675,8 @@ internal sealed class Parser
                     throw Error($"此处不支持方法调用 {funcName}", position);
                 case MemberTypes.Property when (callType & CallType.Property) == 0:
                     throw Error($"此处不支持属性访问 {funcName}", position);
+                case MemberTypes.Property when MemberMetadata.GetGetter((PropertyInfo)member) is null:
+                    throw Error($"属性 {funcName} 没有 getter，无法读取", position);
                 case MemberTypes.Field:
                 case MemberTypes.Method:
                 case MemberTypes.Property:

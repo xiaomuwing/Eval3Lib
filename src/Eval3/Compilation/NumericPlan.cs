@@ -6,14 +6,23 @@ using SysExpr = System.Linq.Expressions.Expression;
 namespace Eval3;
 
 /// <summary>
-/// 整树数值编译器（实验分支）：把整棵数值表达式一次性发射成<b>单个 lambda</b>，
+/// 整树数值编译器：把整棵数值表达式一次性发射成<b>单个 lambda</b>，
 /// 替代旧实现里「每个节点一个 <c>Func&lt;double&gt;</c> 委托 + 闭包」的调用链，
-/// 并在编译期做常量折叠。
+/// 并在编译期做常量折叠与公共子表达式消除（CSE）。
 /// </summary>
 /// <remarks>
+/// <para>
 /// 覆盖范围与旧数值快路径一致（数值常量 / 变量 / 四则 / 取模 / 百分比 / 一元负号 /
 /// 数值函数），额外支持 <c>if(...)</c> 的数值分支。任何无法保证语义等价的节点
 /// 都返回 <see langword="false"/>，由调用方回退到旧路径。
+/// </para>
+/// <para>
+/// <b>CSE 的安全边界</b>：提升（把子式提到区域开头求值一次）只在同一个「求值区域」内进行。
+/// 区域按惰性求值边界划分——<c>if</c> 的两个分支、<c>and</c> / <c>or</c> 的右操作数各自是独立区域，
+/// 区域内的赋值留在分支内部。这样未命中的分支不会被求值，异常与求值顺序都与树遍历一致。
+/// 节点的结构编号用「运算符 + 子节点编号」做整数驻留得到，时间与内存都是 O(n)，
+/// 不会出现长链公式上逐层拼接键字符串的 O(n²) 开销。
+/// </para>
 /// </remarks>
 internal static class NumericPlan
 {
@@ -41,7 +50,7 @@ internal static class NumericPlan
 
         if (!isConstant)
         {
-            body = WrapCse(context, body);
+            body = WrapCse(context.Region, body);
         }
 
         program = isConstant ? new NumericProgram(constantValue) : new NumericProgram(body);
@@ -92,7 +101,7 @@ internal static class NumericPlan
             return false;
         }
 
-        value = WrapCse(context, value);
+        value = WrapCse(context.Region, value);
 
         var breakLabel = SysExpr.Label(typeof(void), "break");
         SysExpr loop = SysExpr.Loop(
@@ -213,11 +222,8 @@ internal static class NumericPlan
             return value is not null;
         }
 
-        SysExpr read = variable.Variable is EvalVariable evalVariable
-            ? SysExpr.Property(SysExpr.Constant(evalVariable, typeof(EvalVariable)), nameof(EvalVariable.Value))
-            : SysExpr.Property(SysExpr.Constant(variable.Variable, typeof(ITypedValue)), nameof(ITypedValue.Value));
-
-        value = SysExpr.Call(AsDoubleMethod, read);
+        // 变量读取内联在使用点：读取不会抛异常（已删除的变量读作空值），不需要提升。
+        value = SysExpr.Call(AsDoubleMethod, VariableAccess.ReadValue(variable.Variable));
         return true;
     }
 
@@ -337,7 +343,10 @@ internal static class NumericPlan
 
         SysExpr leftDate = leftType == typeof(DateTime) ? left! : SysExpr.Call(ToDateMethod, left!);
         SysExpr rightDate = rightType == typeof(DateTime) ? right! : SysExpr.Call(ToDateMethod, right!);
-        value = SysExpr.Property(SysExpr.Subtract(leftDate, rightDate), nameof(TimeSpan.TotalDays));
+
+        // 日期差不参与去重（无法用数值结构键标识），但同样按顺序提升，
+        // 否则它会留在函数体里、晚于右侧已提升的子式求值，异常顺序就与树遍历不同了。
+        value = Hoist(context, SysExpr.Property(SysExpr.Subtract(leftDate, rightDate), nameof(TimeSpan.TotalDays)));
         return true;
     }
 
@@ -357,11 +366,25 @@ internal static class NumericPlan
             return false;
         }
 
-        if (!TryEmit(conditional.WhenTrue, context, out SysExpr? whenTrue, out bool trueConstant, out double trueValue)
-            || !TryEmit(conditional.WhenFalse, context, out SysExpr? whenFalse, out bool falseConstant, out double falseValue))
+        // 两个分支各自在独立区域中发射：分支内的 CSE 赋值必须留在分支内部，
+        // 否则未命中的分支也会被求值（纯函数同样可能抛异常），破坏 if 的惰性语义。
+        EmitContext trueContext = context.InChildRegion();
+        if (!TryEmit(conditional.WhenTrue, trueContext, out SysExpr? whenTrue, out bool trueConstant, out double trueValue)
+            || whenTrue is null)
         {
             return false;
         }
+
+        whenTrue = WrapCse(trueContext.Region, whenTrue);
+
+        EmitContext falseContext = context.InChildRegion();
+        if (!TryEmit(conditional.WhenFalse, falseContext, out SysExpr? whenFalse, out bool falseConstant, out double falseValue)
+            || whenFalse is null)
+        {
+            return false;
+        }
+
+        whenFalse = WrapCse(falseContext.Region, whenFalse);
 
         // 条件本身是常量时直接折叠分支（与惰性求值一致：只保留命中的分支）。
         if (condition is System.Linq.Expressions.ConstantExpression { Value: bool flag })
@@ -382,7 +405,7 @@ internal static class NumericPlan
             return value is not null;
         }
 
-        value = SysExpr.Condition(condition, whenTrue!, whenFalse!);
+        value = SysExpr.Condition(condition, whenTrue, whenFalse);
         return true;
     }
 
@@ -405,13 +428,20 @@ internal static class NumericPlan
 
             case LogicalExpression logical:
             {
-                if (!TryEmitBoolean(logical.Left, context, out SysExpr? left)
-                    || !TryEmitBoolean(logical.Right, context, out SysExpr? right))
+                if (!TryEmitBoolean(logical.Left, context, out SysExpr? left) || left is null)
                 {
                     return false;
                 }
 
-                value = logical.IsAnd ? SysExpr.AndAlso(left!, right!) : SysExpr.OrElse(left!, right!);
+                // 右操作数只在左操作数不能决定结果时才求值：单独一个区域，避免短路失效。
+                EmitContext rightContext = context.InChildRegion();
+                if (!TryEmitBoolean(logical.Right, rightContext, out SysExpr? right) || right is null)
+                {
+                    return false;
+                }
+
+                right = WrapCse(rightContext.Region, right);
+                value = logical.IsAnd ? SysExpr.AndAlso(left, right) : SysExpr.OrElse(left, right);
                 return true;
             }
 
@@ -456,54 +486,199 @@ internal static class NumericPlan
         return false;
     }
 
-    private static SysExpr ReadValue(ITypedValue variable) =>
-        variable is EvalVariable evalVariable
-            ? SysExpr.Property(SysExpr.Constant(evalVariable, typeof(EvalVariable)), nameof(EvalVariable.Value))
-            : SysExpr.Property(SysExpr.Constant(variable, typeof(ITypedValue)), nameof(ITypedValue.Value));
+    private static SysExpr ReadValue(ITypedValue variable) => VariableAccess.ReadValue(variable);
 
     private static int Compare(double left, double right) => left.CompareTo(right);
 
-    /// <summary>发射上下文：变量绑定策略 + 公共子表达式表（仅无方法调用时启用）。</summary>
+    /// <summary>结构编号的保留值：0 表示「不参与 CSE」，1 表示「无右操作数」。</summary>
+    private const int NoId = 0;
+    private const int UnitId = 1;
+
+    private const int OperationNegate = 1;
+    private const int OperationConvert = 2;
+    private const int OperationPercentRatio = 3;
+    private const int OperationPercentOf = 4;
+    private const int OperationArgument = 5;
+    private const int OperationAdd = 6;
+    private const int OperationSubtract = 7;
+    private const int OperationMultiply = 8;
+    private const int OperationDivide = 9;
+    private const int OperationModulo = 10;
+
+    /// <summary>一个求值区域内的公共子表达式表与提升赋值（区域之间互不可见）。</summary>
+    private sealed class Region
+    {
+        public Dictionary<int, ParameterExpression> Cse { get; } = [];
+
+        public List<(ParameterExpression Variable, SysExpr Value)> Assignments { get; } = [];
+    }
+
+    /// <summary>结构编号驻留表：父区域与子区域共享，保证同一结构在整棵树中只有一个编号。</summary>
+    private sealed class Interner
+    {
+        public readonly Dictionary<ITypedValue, int> Variables = new(ReferenceEqualityComparer.Instance);
+
+        public readonly Dictionary<Expression, int> Nodes = new(ReferenceEqualityComparer.Instance);
+
+        public readonly Dictionary<long, int> Constants = [];
+
+        public readonly Dictionary<MemberInfo, int> Members = new(ReferenceEqualityComparer.Instance);
+
+        public readonly Dictionary<(int Operation, int Left, int Right), int> Shapes = [];
+
+        public int Next = UnitId;
+    }
+
+    /// <summary>发射上下文：变量绑定策略 + 当前求值区域 + 结构编号驻留表。</summary>
     private sealed class EmitContext
     {
-        public Func<VariableExpression, SysExpr?>? VariableEmitter { get; init; }
+        private readonly Interner _interner;
 
-        public Dictionary<string, ParameterExpression>? Cse { get; init; }
-
-        public List<(ParameterExpression Variable, SysExpr Value)>? Assignments { get; init; }
-
-        private readonly Dictionary<ITypedValue, int> _variableIds = new(ReferenceEqualityComparer.Instance);
-
-        public int VariableId(ITypedValue variable)
+        private EmitContext(
+            Interner interner,
+            Func<VariableExpression, SysExpr?>? variableEmitter,
+            Region? region)
         {
-            if (!_variableIds.TryGetValue(variable, out int id))
-            {
-                id = _variableIds.Count;
-                _variableIds[variable] = id;
-            }
-
-            return id;
+            _interner = interner;
+            VariableEmitter = variableEmitter;
+            Region = region;
         }
+
+        public Func<VariableExpression, SysExpr?>? VariableEmitter { get; }
+
+        /// <summary>当前求值区域；整棵树含非纯调用时为 <see langword="null"/>（不做 CSE）。</summary>
+        public Region? Region { get; }
 
         public static EmitContext Create(
             Expression root,
             Func<VariableExpression, SysExpr?>? variableEmitter = null)
         {
-            // 只有整条公式没有方法调用时才做 CSE：此时求值无副作用，
-            // 重复子式合并不会改变可观测行为（变量在求值期间不会被改写）。
+            // 整条公式的调用全部声明为纯函数时才做 CSE：此时求值没有可观察的副作用，
+            // 同一区域内重复出现的子式合并后，结果与逐节点求值一致。
             bool pure = !ContainsImpureCall(root);
-            return new EmitContext
-            {
-                VariableEmitter = variableEmitter,
-                Cse = pure ? new Dictionary<string, ParameterExpression>(StringComparer.Ordinal) : null,
-                Assignments = pure ? [] : null,
-            };
+            return new EmitContext(new Interner(), variableEmitter, pure ? new Region() : null);
         }
+
+        /// <summary>进入一个独立的求值区域（条件分支 / 短路右操作数）。</summary>
+        public EmitContext InChildRegion() =>
+            new(_interner, VariableEmitter, Region is null ? null : new Region());
+
+        public int VariableId(ITypedValue variable) => Intern(_interner.Variables, variable);
+
+        private int ConstantId(double value) => Intern(_interner.Constants, BitConverter.DoubleToInt64Bits(value));
+
+        private int MemberId(MemberInfo member) => Intern(_interner.Members, member);
+
+        private int ShapeId(int operation, int left, int right) => Intern(_interner.Shapes, (operation, left, right));
+
+        private int Intern<TKey>(Dictionary<TKey, int> map, TKey key)
+            where TKey : notnull
+        {
+            if (!map.TryGetValue(key, out int id))
+            {
+                id = ++_interner.Next;
+                map[key] = id;
+            }
+
+            return id;
+        }
+
+        /// <summary>
+        /// 节点的结构编号：运算符 + 子节点编号完全相同的两个节点得到同一个编号（精确，无哈希碰撞）。
+        /// 每个节点只计算一次（按引用记忆化），整棵树合计 O(n)。
+        /// </summary>
+        public int GetCseId(Expression node)
+        {
+            if (_interner.Nodes.TryGetValue(node, out int cached))
+            {
+                return cached;
+            }
+
+            int id = ComputeCseId(node);
+            _interner.Nodes[node] = id;
+            return id;
+        }
+
+        private int ComputeCseId(Expression node)
+        {
+            switch (node)
+            {
+                case ConstantExpression { EvalType: EvalType.Number, Value: double number }:
+                    return ConstantId(number);
+
+                case VariableExpression variable:
+                    return VariableId(variable.Variable);
+
+                case NegateExpression negate:
+                    return Unary(OperationNegate, negate.Operand);
+
+                case ConvertExpression { EvalType: EvalType.Number } convert:
+                    return Unary(OperationConvert, convert.SourceExpression);
+
+                case PercentExpression percent when percent.Context is null:
+                    return Unary(OperationPercentRatio, percent.Operand);
+
+                case PercentExpression percent:
+                    return Binary(OperationPercentOf, percent.Operand, percent.Context!);
+
+                case BinaryExpression { Operator: NumericOperator numericOperator } binary:
+                    return Binary(OperationOf(numericOperator), binary.Left, binary.Right);
+
+                case MethodCallExpression call when call.TargetExpression is null && MemberMetadata.IsPure(call.Member):
+                    return Call(call);
+
+                default:
+                    return NoId;
+            }
+        }
+
+        private int Unary(int operation, Expression operand)
+        {
+            int operandId = GetCseId(operand);
+            return operandId == NoId ? NoId : ShapeId(operation, operandId, UnitId);
+        }
+
+        private int Binary(int operation, Expression left, Expression right)
+        {
+            if (operation == NoId)
+            {
+                return NoId;
+            }
+
+            int leftId = GetCseId(left);
+            int rightId = GetCseId(right);
+            return leftId == NoId || rightId == NoId ? NoId : ShapeId(operation, leftId, rightId);
+        }
+
+        private int Call(MethodCallExpression call)
+        {
+            int id = MemberId(call.Member);
+            foreach (Expression argument in call.Arguments)
+            {
+                int argumentId = GetCseId(argument);
+                if (argumentId == NoId)
+                {
+                    return NoId;
+                }
+
+                id = ShapeId(OperationArgument, id, argumentId);
+            }
+
+            return id;
+        }
+
+        private static int OperationOf(NumericOperator numericOperator) =>
+            numericOperator == Operators.Add ? OperationAdd :
+            numericOperator == Operators.Subtract ? OperationSubtract :
+            numericOperator == Operators.Multiply ? OperationMultiply :
+            numericOperator == Operators.Divide ? OperationDivide :
+            numericOperator == Operators.Modulo ? OperationModulo :
+            NoId;
     }
 
     private static bool ContainsImpureCall(Expression node)
     {
-        if (node is MethodCallExpression call && !IsPure(call.Member))
+        if (node is MethodCallExpression call && !MemberMetadata.IsPure(call.Member))
         {
             return true;
         }
@@ -519,89 +694,44 @@ internal static class NumericPlan
         return false;
     }
 
-    /// <summary>成员是否声明为纯函数：库/成员带 <see cref="PureAttribute"/>，且未被 <see cref="ImpureAttribute"/> 排除。</summary>
-    private static bool IsPure(System.Reflection.MemberInfo member)
-    {
-        if (member.GetCustomAttribute<ImpureAttribute>() is not null)
-        {
-            return false;
-        }
-
-        return member.GetCustomAttribute<PureAttribute>() is not null
-            || member.DeclaringType?.GetCustomAttribute<PureAttribute>() is not null;
-    }
-
     private static SysExpr ApplyCse(EmitContext context, Expression node, SysExpr value)
     {
-        if (context.Cse is null)
+        Region? region = context.Region;
+        if (region is null)
         {
             return value;
         }
 
-        string? key = CseKey(node, context);
-        if (key is null)
+        int id = context.GetCseId(node);
+        if (id == NoId)
         {
             return value;
         }
 
-        if (context.Cse.TryGetValue(key, out ParameterExpression? existing))
+        if (region.Cse.TryGetValue(id, out ParameterExpression? existing))
         {
             return existing;
         }
 
-        var variable = SysExpr.Variable(typeof(double), "cse" + context.Assignments!.Count);
-        context.Assignments.Add((variable, value));
-        context.Cse[key] = variable;
+        ParameterExpression variable = Declare(region, value);
+        region.Cse[id] = variable;
         return variable;
     }
 
-    /// <summary>结构键：只覆盖纯数值节点（无方法调用、无副作用），用于安全的公共子表达式消除。</summary>
-    private static string? CseKey(Expression node, EmitContext context) => node switch
+    /// <summary>把子式提升为区域内的局部变量（不参与去重），保持与树遍历一致的求值顺序。</summary>
+    private static SysExpr Hoist(EmitContext context, SysExpr value) =>
+        context.Region is null ? value : Declare(context.Region, value);
+
+    private static ParameterExpression Declare(Region region, SysExpr value)
     {
-        ConstantExpression { EvalType: EvalType.Number, Value: double number } =>
-            "c" + BitConverter.DoubleToInt64Bits(number).ToString("X16"),
-        VariableExpression variable => "v" + context.VariableId(variable.Variable),
-        NegateExpression negate => WrapKey("n", CseKey(negate.Operand, context)),
-        ConvertExpression { EvalType: EvalType.Number } convert =>
-            WrapKey("x", CseKey(convert.SourceExpression, context)),
-        PercentExpression percent when percent.Context is null =>
-            WrapKey("p", CseKey(percent.Operand, context)),
-        PercentExpression percent =>
-            WrapKey2("P", CseKey(percent.Operand, context), CseKey(percent.Context!, context)),
-        BinaryExpression { Operator: NumericOperator numericOperator } binary =>
-            WrapKey2("b" + numericOperator.Symbol, CseKey(binary.Left, context), CseKey(binary.Right, context)),
-        MethodCallExpression call when call.TargetExpression is null && IsPure(call.Member) =>
-            MethodCallKey(call, context),
-        _ => null,
-    };
-
-    private static string? MethodCallKey(MethodCallExpression call, EmitContext context)
-    {
-        var parts = new List<string>(call.Arguments.Count);
-        foreach (Expression argument in call.Arguments)
-        {
-            string? key = CseKey(argument, context);
-            if (key is null)
-            {
-                return null;
-            }
-
-            parts.Add(key);
-        }
-
-        return "m" + call.Member.DeclaringType?.FullName + "::" + call.Member.Name
-            + "#" + call.Member.MetadataToken + "(" + string.Join(",", parts) + ")";
+        var variable = SysExpr.Variable(typeof(double), "cse" + region.Assignments.Count);
+        region.Assignments.Add((variable, value));
+        return variable;
     }
 
-    private static string? WrapKey(string prefix, string? child) =>
-        child is null ? null : prefix + "(" + child + ")";
-
-    private static string? WrapKey2(string prefix, string? left, string? right) =>
-        left is null || right is null ? null : prefix + "(" + left + "," + right + ")";
-
-    private static SysExpr WrapCse(EmitContext context, SysExpr body)
+    private static SysExpr WrapCse(Region? region, SysExpr body)
     {
-        if (context.Assignments is not { Count: > 0 } assignments)
+        if (region?.Assignments is not { Count: > 0 } assignments)
         {
             return body;
         }

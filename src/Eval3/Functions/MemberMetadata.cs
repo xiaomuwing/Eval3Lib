@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Reflection;
 
 namespace Eval3;
@@ -5,6 +6,18 @@ namespace Eval3;
 /// <summary>成员元数据读取辅助。</summary>
 internal static class MemberMetadata
 {
+    private static readonly ConcurrentDictionary<MemberInfo, bool> PureCache = new();
+
+    /// <summary>
+    /// 成员是否声明为纯函数：库 / 成员带 <see cref="PureAttribute"/>，且未被 <see cref="ImpureAttribute"/> 排除。
+    /// 特性反射按成员缓存，避免每次编译公式都重复查询。
+    /// </summary>
+    public static bool IsPure(MemberInfo member) =>
+        PureCache.GetOrAdd(member, static target =>
+            target.GetCustomAttribute<ImpureAttribute>() is null
+            && (target.GetCustomAttribute<PureAttribute>() is not null
+                || target.DeclaringType?.GetCustomAttribute<PureAttribute>() is not null));
+
     /// <summary>取成员的参数列表（方法参数 / 索引器参数）。</summary>
     public static ParameterInfo[] GetParameters(MemberInfo member) => member switch
     {

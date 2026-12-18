@@ -16,10 +16,18 @@ internal sealed class MemberResolver
 
     private readonly ConcurrentDictionary<MemberCacheKey, MemberInfo[]> _cache = new();
 
-    /// <summary>取候选成员。</summary>
-    public MemberInfo[] GetMembers(Type type, string? name, bool ignoreCase)
+    /// <summary>
+    /// 取候选成员。
+    /// </summary>
+    /// <param name="type">成员所在的类型。</param>
+    /// <param name="name">成员名；为 <see langword="null"/> 时取默认成员（索引器 / 默认属性）。</param>
+    /// <param name="ignoreCase">成员名是否忽略大小写。</param>
+    /// <param name="staticOnly">只返回静态成员（以 <see cref="Type"/> 注册的静态函数库）：
+    /// 否则 <see cref="object"/> 的实例方法（ToString / Equals / GetHashCode / GetType）会被暴露出来，
+    /// 而静态库没有实例可调用。</param>
+    public MemberInfo[] GetMembers(Type type, string? name, bool ignoreCase, bool staticOnly = false)
     {
-        var key = new MemberCacheKey(type, name, ignoreCase);
+        var key = new MemberCacheKey(type, name, ignoreCase, staticOnly);
         return _cache.GetOrAdd(key, static k => Resolve(k));
     }
 
@@ -48,7 +56,23 @@ internal sealed class MemberResolver
 
     private static MemberInfo[] Resolve(MemberCacheKey key)
     {
-        BindingFlags flags = key.IgnoreCase ? SearchFlags | BindingFlags.IgnoreCase : SearchFlags;
+        // 静态库没有实例，索引器 / 默认属性（必然是实例成员）不构成候选。
+        if (key.StaticOnly && key.Name is null)
+        {
+            return [];
+        }
+
+        BindingFlags flags = SearchFlags;
+        if (key.IgnoreCase)
+        {
+            flags |= BindingFlags.IgnoreCase;
+        }
+
+        if (key.StaticOnly)
+        {
+            flags &= ~BindingFlags.Instance;
+        }
+
         try
         {
             return key.Name is null ? key.Type.GetDefaultMembers() : key.Type.GetMember(key.Name, flags);
@@ -156,5 +180,5 @@ internal sealed class MemberResolver
         return argument.EvalType == EvalType.Object ? 1 : 0;
     }
 
-    private readonly record struct MemberCacheKey(Type Type, string? Name, bool IgnoreCase);
+    private readonly record struct MemberCacheKey(Type Type, string? Name, bool IgnoreCase, bool StaticOnly);
 }

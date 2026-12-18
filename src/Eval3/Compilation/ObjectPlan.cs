@@ -1,6 +1,7 @@
 using System.Reflection;
 using Eval3.Compilation;
 using SysExpr = System.Linq.Expressions.Expression;
+using IndexExpression = System.Linq.Expressions.IndexExpression;
 
 namespace Eval3;
 
@@ -29,11 +30,16 @@ internal static class ObjectPlan
     private static readonly MethodInfo ConvertToMethod =
         typeof(ValueConvert).GetMethod(nameof(ValueConvert.ConvertTo))!;
 
-    private static readonly MethodInfo GetValueIntMethod =
-        typeof(Array).GetMethod(nameof(Array.GetValue), [typeof(int)])!;
+    // 数组取值走 ArrayIndexExpression 的校验方法：与树遍历共用同一份下标规则与错误信息。
+    private static readonly MethodInfo GetElementMethod =
+        typeof(ArrayIndexExpression).GetMethod(
+            nameof(ArrayIndexExpression.GetElement),
+            BindingFlags.NonPublic | BindingFlags.Static)!;
 
-    private static readonly MethodInfo GetValueIntsMethod =
-        typeof(Array).GetMethod(nameof(Array.GetValue), [typeof(int[])])!;
+    private static readonly MethodInfo GetElementsMethod =
+        typeof(ArrayIndexExpression).GetMethod(
+            nameof(ArrayIndexExpression.GetElements),
+            BindingFlags.NonPublic | BindingFlags.Static)!;
 
     private static readonly MethodInfo Concat2Method =
         typeof(string).GetMethod(nameof(string.Concat), [typeof(string), typeof(string)])!;
@@ -80,10 +86,20 @@ internal static class ObjectPlan
                 return true;
 
             case VariableExpression variable:
-                // 变量按“原始 object 值”发射：decimal 精度、null 语义、日期 null 等
+                // 变量按“原始 object 值”发射：decimal 精度、日期 null 等
                 // 与树遍历完全一致；数值子式会在使用点转 double（不改变精度语义）。
                 value = ReadValue(variable.Variable);
                 type = typeof(object);
+                if (variable.EvalType == EvalType.Number)
+                {
+                    // 数值型变量的 null 按 0 处理，与 VariableExpression.Evaluate 一致。
+                    // 发射成内联三元表达式（而不是方法调用），不增加调用开销。
+                    value = SysExpr.Condition(
+                        SysExpr.Equal(value, SysExpr.Constant(null, typeof(object))),
+                        SysExpr.Constant(0d, typeof(object)),
+                        value);
+                }
+
                 return true;
 
             case NegateExpression negate:
@@ -427,33 +443,45 @@ internal static class ObjectPlan
         SysExpr? callExpression = member switch
         {
             MethodInfo { IsStatic: true } method => SysExpr.Call(method, arguments),
-            MethodInfo method => SysExpr.Call(target!, method, arguments),
+            MethodInfo method => target is null ? null : SysExpr.Call(target, method, arguments),
             PropertyInfo property => BuildProperty(property, target, arguments),
             FieldInfo { IsStatic: true } field => SysExpr.Field(null, field),
-            FieldInfo field => SysExpr.Field(target!, field),
+            FieldInfo field => target is null ? null : SysExpr.Field(target, field),
             _ => null,
         };
 
         if (callExpression is null)
         {
+            // 实例成员没有可用的调用目标（静态库上不应出现）：交回树遍历。
             return false;
         }
 
         value = callExpression;
         type = MemberMetadata.GetResultType(member);
+        if (type == typeof(void))
+        {
+            // 无返回值方法：调用后返回 null，与 MethodInvoker 的行为一致。
+            value = SysExpr.Block(callExpression, SysExpr.Constant(null, typeof(object)));
+            type = typeof(object);
+        }
+
         return true;
     }
 
-    private static SysExpr BuildProperty(PropertyInfo property, SysExpr? target, List<SysExpr> arguments)
+    private static IndexExpression? BuildProperty(PropertyInfo property, SysExpr? target, List<SysExpr> arguments)
     {
-        MethodInfo getter = MemberMetadata.GetGetter(property)
-            ?? throw new NotSupportedException($"属性 {property.Name} 没有 getter");
+        MethodInfo? getter = MemberMetadata.GetGetter(property);
+        if (getter is null)
+        {
+            return null;
+        }
+
         if (getter.IsStatic)
         {
             return SysExpr.Property(null, property, arguments);
         }
 
-        return SysExpr.Property(target!, property, arguments);
+        return target is null ? null : SysExpr.Property(target, property, arguments);
     }
 
     private static bool TryEmitArrayIndex(ArrayIndexExpression index, out SysExpr? value, out Type type)
@@ -466,10 +494,9 @@ internal static class ObjectPlan
             return false;
         }
 
-        SysExpr arrayExpression = arrayType == typeof(Array)
-            ? array!
-            : SysExpr.Convert(array!, typeof(Array));
-
+        // 参数按「数组 → 各下标」的顺序求值，与树遍历一致。
+        SysExpr target = Box(array!, arrayType);
+        SysExpr name = SysExpr.Constant(index.Array.Name ?? string.Empty, typeof(string));
         Type elementType = index.SystemType;
         SysExpr getValue;
         if (index.Indices.Count == 1)
@@ -479,14 +506,11 @@ internal static class ObjectPlan
                 return false;
             }
 
-            getValue = SysExpr.Call(
-                arrayExpression,
-                GetValueIntMethod,
-                SysExpr.Convert(Number(indexValue!, indexType), typeof(int)));
+            getValue = SysExpr.Call(GetElementMethod, target, Number(indexValue!, indexType), name);
         }
         else
         {
-            var indexes = new List<SysExpr>(index.Indices.Count);
+            var indices = new List<SysExpr>(index.Indices.Count);
             foreach (Expression indexNode in index.Indices)
             {
                 if (!TryEmit(indexNode, out SysExpr? indexValue, out Type indexType))
@@ -494,10 +518,10 @@ internal static class ObjectPlan
                     return false;
                 }
 
-                indexes.Add(SysExpr.Convert(Number(indexValue!, indexType), typeof(int)));
+                indices.Add(Number(indexValue!, indexType));
             }
 
-            getValue = SysExpr.Call(arrayExpression, GetValueIntsMethod, SysExpr.NewArrayInit(typeof(int), indexes));
+            getValue = SysExpr.Call(GetElementsMethod, target, SysExpr.NewArrayInit(typeof(double), indices), name);
         }
 
         value = elementType == typeof(object) ? getValue : SysExpr.Convert(getValue, elementType);
@@ -576,10 +600,7 @@ internal static class ObjectPlan
         _ => false,
     };
 
-    private static SysExpr ReadValue(ITypedValue variable) =>
-        variable is EvalVariable evalVariable
-            ? SysExpr.Property(SysExpr.Constant(evalVariable, typeof(EvalVariable)), nameof(EvalVariable.Value))
-            : SysExpr.Property(SysExpr.Constant(variable, typeof(ITypedValue)), nameof(ITypedValue.Value));
+    private static SysExpr ReadValue(ITypedValue variable) => VariableAccess.ReadValue(variable);
 
     private static SysExpr Box(SysExpr value, Type type) =>
         type == typeof(object) ? value : SysExpr.Convert(value, typeof(object));

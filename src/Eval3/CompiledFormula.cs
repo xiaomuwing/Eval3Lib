@@ -29,20 +29,68 @@ public sealed class CompiledFormula
         }
 
         // 1) 优先整树数值编译（无委托链、常量折叠、数值 if）：只发射，首次求值再生成 IL。
-        if (useWholeTreeNumeric && NumericPlan.TryBuild(root, out NumericProgram? numericProgram))
+        if (useWholeTreeNumeric && TryBuildNumericPlan(root, out NumericProgram? numericProgram))
         {
             _numericProgram = numericProgram;
         }
-        else if (root.TryBuildNumeric(out Func<double> legacy))
+        else if (TryBuildLegacyNumeric(root, out Func<double>? legacy))
         {
             // 2) 回退旧的逐节点数值委托（日期差等少数场景）。
             _legacyNumeric = legacy;
         }
 
         // 3) 非数值公式走整树对象编译；数值公式的 Evaluate 复用数值委托（根节点一次装箱）。
-        if (!HasNumericFastPath && useWholeTreeNumeric && ObjectPlan.TryBuild(root, out ObjectProgram? objectProgram))
+        if (!HasNumericFastPath && useWholeTreeNumeric && TryBuildObjectPlan(root, out ObjectProgram? objectProgram))
         {
             _objectProgram = objectProgram;
+        }
+    }
+
+    // 整树编译只是优化：发射阶段遇到无法表示的成员（void 方法、只写属性、目标为空的实例成员等）
+    // 会抛出异常，此时必须回退到树遍历，而不是让 Compile / Evaluate 整体失败。
+
+    private static bool TryBuildNumericPlan(Expression root, out NumericProgram? program)
+    {
+        try
+        {
+            return NumericPlan.TryBuild(root, out program);
+        }
+#pragma warning disable CA1031
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            program = null;
+            return false;
+        }
+    }
+
+    private static bool TryBuildLegacyNumeric(Expression root, out Func<double>? evaluate)
+    {
+        try
+        {
+            return root.TryBuildNumeric(out evaluate);
+        }
+#pragma warning disable CA1031
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            evaluate = null;
+            return false;
+        }
+    }
+
+    private static bool TryBuildObjectPlan(Expression root, out ObjectProgram? program)
+    {
+        try
+        {
+            return ObjectPlan.TryBuild(root, out program);
+        }
+#pragma warning disable CA1031
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            program = null;
+            return false;
         }
     }
 
@@ -111,7 +159,8 @@ public sealed class CompiledFormula
         catch (Exception exception)
 #pragma warning restore CA1031
         {
-            Expression? node = ExpressionDiagnostics.FindFaultingNode(Root);
+            // 把原始异常一并交给定位器：含非纯函数的公式不会为了定位而重复调用它们。
+            Expression? node = ExpressionDiagnostics.FindFaultingNode(Root, exception);
             throw new FormulaRuntimeException(Formula, exception, node);
         }
     }
@@ -156,21 +205,13 @@ public sealed class CompiledFormula
         return evaluate is not null;
     }
 
-    /// <summary>decimal / long 公式不进入整树编译：整树路径按 double 发射会丢精度或溢出。</summary>
+    /// <summary>
+    /// decimal / long 公式不进入整树编译：整树路径按 double 发射会丢精度或溢出。
+    /// 按节点的静态类型判断（常量 / 变量 / 运算结果 / 成员返回值），并递归检查所有子节点。
+    /// </summary>
     private static bool ContainsNonDouble(Expression node)
     {
-        if (node is ConstantExpression { Value: decimal or long })
-        {
-            return true;
-        }
-
-        if (node is VariableExpression variable
-            && (variable.SystemType == typeof(decimal) || variable.SystemType == typeof(long)))
-        {
-            return true;
-        }
-
-        if (node is BinaryExpression { Operator: DecimalOperator or LongOperator })
+        if (node.SystemType == typeof(decimal) || node.SystemType == typeof(long))
         {
             return true;
         }

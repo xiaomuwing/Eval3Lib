@@ -123,6 +123,9 @@ internal sealed class LibraryView : ViewBase
         }
 
         _suppressCheckEvents = false;
+
+        // 本方法每次进入页面都会调用：先退订再订阅，避免事件处理函数重复挂载。
+        _libraries.ItemCheck -= OnLibraryItemCheck;
         _libraries.ItemCheck += OnLibraryItemCheck;
         RefreshFunctions();
     }

@@ -4,8 +4,8 @@ namespace Eval3;
 public sealed class EvalVariable : ITypedValue, IHasDescription
 {
     private volatile object? _value;
-    private Type _systemType;
-    private EvalType _evalType;
+    private volatile Type _systemType;
+    private volatile EvalType _evalType;
 
     /// <summary>创建变量。</summary>
     /// <param name="name">变量名。</param>

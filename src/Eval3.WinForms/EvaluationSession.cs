@@ -213,13 +213,19 @@ public sealed class EvaluationSession
         }
     }
 
-    private Evaluator BuildEvaluator()
+    /// <summary>
+    /// 创建与当前会话配置相同、但关闭解析缓存的求值器：用于测量「真正的首次解析」开销。
+    /// </summary>
+    public Evaluator CreateUncachedEvaluator() => BuildEvaluator(enableParseCache: false);
+
+    private Evaluator BuildEvaluator(bool enableParseCache = true)
     {
         var evaluator = new Evaluator(new EvaluatorOptions
         {
             Syntax = _syntax,
             PercentMode = _percentMode,
             CaseSensitive = _caseSensitive,
+            EnableParseCache = enableParseCache,
         });
 
         evaluator.AddEnvironmentFunctions(Variables);

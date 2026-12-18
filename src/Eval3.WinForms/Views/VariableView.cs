@@ -247,6 +247,10 @@ internal sealed class VariableView : ViewBase
             ? row.Variable
             : Session.Variables.Find(row.OriginalName);
 
+        // 静态类型必须跟着「类型」列走：只改 Value 的话，变量的静态类型仍是旧类型，
+        // 引用它的公式会按旧类型推导并抛转换异常。
+        Type systemType = SystemTypeOf(row.TypeName);
+
         if (existing is null || !string.Equals(existing.Name, name, StringComparison.Ordinal))
         {
             if (existing is not null)
@@ -254,11 +258,12 @@ internal sealed class VariableView : ViewBase
                 Session.Variables.Remove(existing.Name);
             }
 
-            row.Variable = Session.Variables.Set(name, value, row.Description);
+            row.Variable = Session.Variables.Set(name, value, systemType, row.Description);
         }
         else
         {
             existing.Value = value;
+            existing.SetSystemType(systemType);
             existing.Description = row.Description;
             row.Variable = existing;
         }
@@ -267,6 +272,14 @@ internal sealed class VariableView : ViewBase
         RaiseChanged();
         Reload();
     }
+
+    private static Type SystemTypeOf(string typeName) => typeName switch
+    {
+        "数值" => typeof(double),
+        "日期" => typeof(DateTime),
+        "布尔" => typeof(bool),
+        _ => typeof(string),
+    };
 
     private static bool TryParseValue(string typeName, string text, out object? value, out string? error)
     {

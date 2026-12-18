@@ -50,9 +50,12 @@ internal sealed class Tokenizer
                 case >= '0' and <= '9':
                     return ReadNumber(start);
                 case '-':
-                case '?':
                     _pos = start + 1;
                     return new Token(TokenType.OperatorMinus, start, 1);
+                case '?':
+                    // 旧版把 '?' 当作减号（5 ? 3 → 2），README 语法表从未提及。
+                    // 静默算错比报错更危险：这里明确拒绝，并提示正确的写法。
+                    throw _parser.Error("不支持字符 '?'：减法请用 '-'（旧版曾把 '?' 当作减号）", start);
                 case '+':
                     _pos = start + 1;
                     return new Token(TokenType.OperatorPlus, start, 1);
@@ -379,16 +382,19 @@ internal sealed class Tokenizer
 
     private static bool TryParseDate(ReadOnlySpan<char> text, out DateTime date)
     {
-        if (DateTime.TryParse(text, CultureInfo.CurrentCulture, DateTimeStyles.None, out date))
-        {
-            return true;
-        }
-
+        // 先按固定格式表（不变文化）解析：同一公式在任何区域设置下都得到同一个日期。
+        // 歧义写法（如 01/02/2024）按格式表顺序理解为「日/月/年」。
         if (DateTime.TryParseExact(text, DateFormats, CultureInfo.InvariantCulture, DateTimeStyles.None, out date))
         {
             return true;
         }
 
-        return DateTime.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out date);
+        if (DateTime.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out date))
+        {
+            return true;
+        }
+
+        // 最后才尝试当前区域设置：只影响上面两种方式都无法识别的写法（如 #2024年1月31日#）。
+        return DateTime.TryParse(text, CultureInfo.CurrentCulture, DateTimeStyles.None, out date);
     }
 }

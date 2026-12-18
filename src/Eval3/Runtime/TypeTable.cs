@@ -27,7 +27,7 @@ internal static class TypeTable
         [typeof(bool)] = EvalType.Boolean,
         [typeof(DateTime)] = EvalType.Date,
         [typeof(DateTimeOffset)] = EvalType.Date,
-        [typeof(TimeSpan)] = EvalType.Number,
+        // TimeSpan 没有到数值的合理换算（AsDouble 会抛异常），按 Object 处理而不是伪装成数值。
         [typeof(object)] = EvalType.Object,
     }.ToFrozenDictionary();
 

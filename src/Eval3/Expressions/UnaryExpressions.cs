@@ -16,7 +16,41 @@ public sealed class NegateExpression : Expression
     public override EvalType EvalType => EvalType.Number;
 
     /// <inheritdoc />
-    public override object? Evaluate() => -_operand.EvaluateNumber();
+    public override Type SystemType => _operand.SystemType switch
+    {
+        var type when type == typeof(long) => typeof(long),
+        var type when type == typeof(decimal) => typeof(decimal),
+        _ => typeof(double),
+    };
+
+    /// <inheritdoc />
+    public override object? Evaluate()
+    {
+        object? value = _operand.Evaluate();
+        switch (_operand.SystemType)
+        {
+            case var type when type == typeof(long):
+            {
+                // Integer 模式：取负保持 long；只有 long.MinValue 会溢出，此时提升为 decimal。
+                long integer = ValueConvert.ToInt64(value);
+                try
+                {
+                    return checked(-integer);
+                }
+                catch (OverflowException)
+                {
+                    return -(decimal)integer;
+                }
+            }
+
+            case var type when type == typeof(decimal):
+                // Decimal 模式：按十进制取负，不经过 double。
+                return -ValueConvert.ToDecimal(value);
+
+            default:
+                return -ValueConvert.AsDouble(value);
+        }
+    }
 
     /// <inheritdoc />
     public override IReadOnlyList<Expression> Children => [_operand];

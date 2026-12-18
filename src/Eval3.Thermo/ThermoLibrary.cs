@@ -165,7 +165,11 @@ public static class ThermoLibrary
     /// <summary>已知压力(MPa)和温度(℃)，求普朗特数。</summary>
     public static double PT2PRN(double p, double t) => Guard(Steam.pr_pt(Check(p, t), Kelvin(t)), "普朗特数");
 
-    /// <summary>已知压力(MPa)和温度(℃)，求干度（0~1）。单相区按其所在侧返回 0（未饱和水）或 1（过热汽）。</summary>
+    /// <summary>已知压力(MPa)和温度(℃)，判断相态：未饱和水返回 0，过热汽返回 1。</summary>
+    /// <remarks>
+    /// 湿蒸汽区无法由 P、T 求干度：此时压力与温度不独立（T = Tsat(P)），同一个 (P, T) 对应任意干度。
+    /// 本函数在该区按温度落在饱和线的哪一侧返回 0 或 1，不是干度。需要真实干度时应由 (P, h) 或 (P, s) 反算。
+    /// </remarks>
     public static double PT2X(double p, double t)
     {
         double pressure = Check(p, t);
